@@ -1,0 +1,27 @@
+# Closes and locks every new pull request, unread; CONTRIBUTING.md says why.
+# pull_request_target runs with this repository's token even for a fork's
+# pull request, and is safe here because the pull request's code is never
+# checked out.
+name: Close pull requests
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+  # Locking goes through the issues endpoint, which a pull request shares.
+  issues: write
+
+jobs:
+  close:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close and lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr close "$NUMBER" --repo "$REPO" --comment "Thank you for the interest. This project does not accept pull requests, and this one has been closed; CONTRIBUTING.md says why. If it fixes a bug, please open an issue describing the problem."
+          gh api --method PUT "repos/$REPO/issues/$NUMBER/lock" --silent

@@ -1,0 +1,6 @@
+# Every build targets x86-64-v2 (SSE 4.2 and POPCNT). Windows 11 from 24H2 will not run on a
+# processor without them, so this costs no user anything, and it makes rounding a single
+# instruction where the baseline x86-64 calls a library function for it. It changes no
+# sample: the instructions round exactly as the library does, and v2 has no fused multiply-add.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
