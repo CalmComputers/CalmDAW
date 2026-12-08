@@ -367,11 +367,7 @@ pub struct ClapProcessor {
 }
 
 impl ClapProcessor {
-    fn new(
-        audio: StartedPluginAudioProcessor<DawHost>,
-        ports: Ports,
-        asked: Arc<Asked>,
-    ) -> Self {
+    fn new(audio: StartedPluginAudioProcessor<DawHost>, ports: Ports, asked: Arc<Asked>) -> Self {
         let buffers = |counts: &[usize]| -> Vec<Vec<Vec<f32>>> {
             counts.iter().map(|channels| vec![vec![0.0; MAX_BLOCK]; *channels]).collect()
         };
@@ -464,7 +460,8 @@ impl Processor for ClapProcessor {
             }));
 
         let now = block.transport;
-        let mut flags = TransportFlags::HAS_TEMPO | TransportFlags::HAS_BEATS_TIMELINE | TransportFlags::HAS_TIME_SIGNATURE;
+        let mut flags =
+            TransportFlags::HAS_TEMPO | TransportFlags::HAS_BEATS_TIMELINE | TransportFlags::HAS_TIME_SIGNATURE;
         if now.playing {
             flags |= TransportFlags::IS_PLAYING;
         }

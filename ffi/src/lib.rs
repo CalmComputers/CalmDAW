@@ -338,8 +338,11 @@ pub unsafe extern "C" fn calmdaw_plugin_load(
 pub unsafe extern "C" fn calmdaw_plugin_clear(daw: *const Daw, strip: i32, slot: i32) -> i32 {
     let daw = unsafe { &*daw };
     let slot = u8::from(slot != 0);
-    let before =
-        if slot == 0 { daw.engine.set_saw(strip as StripId) } else { daw.engine.set_processor(strip as StripId, Slot::Effect, None) };
+    let before = if slot == 0 {
+        daw.engine.set_saw(strip as StripId)
+    } else {
+        daw.engine.set_processor(strip as StripId, Slot::Effect, None)
+    };
     match before {
         Ok(before) => {
             match daw.main.borrow_mut().plugins.remove(&(strip as StripId, slot)) {
@@ -621,10 +624,12 @@ pub unsafe extern "C" fn calmdaw_midi_open(daw: *const Daw, name: *const c_char)
     };
     input.ignore(midir::Ignore::All);
     let ports = input.ports();
-    let Some(port) =
-        ports.iter().find(|p| name.is_empty() || input.port_name(p).is_ok_and(|n| n == name))
-    else {
-        return daw.fail(if name.is_empty() { "there is no MIDI input".to_string() } else { format!("there is no MIDI input named {name}") });
+    let Some(port) = ports.iter().find(|p| name.is_empty() || input.port_name(p).is_ok_and(|n| n == name)) else {
+        return daw.fail(if name.is_empty() {
+            "there is no MIDI input".to_string()
+        } else {
+            format!("there is no MIDI input named {name}")
+        });
     };
     let (engine, keys) = (daw.engine.clone(), daw.keys.clone());
     let heard = move |_stamp: u64, message: &[u8], _: &mut ()| {

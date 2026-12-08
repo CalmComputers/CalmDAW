@@ -20,8 +20,15 @@ pub struct Event {
 /// A note's `id` ties its end to its start.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EventKind {
-    NoteOn { id: u32, pitch: f32, velocity: f32 },
-    NoteOff { id: u32, pitch: f32 },
+    NoteOn {
+        id: u32,
+        pitch: f32,
+        velocity: f32,
+    },
+    NoteOff {
+        id: u32,
+        pitch: f32,
+    },
     /// Every note sounding is let go.
     AllNotesOff,
 }
@@ -133,7 +140,14 @@ impl Saw {
                     .voices
                     .iter()
                     .position(|v| !v.active)
-                    .or_else(|| self.voices.iter().enumerate().filter(|(_, v)| !v.held).min_by_key(|(_, v)| v.age).map(|(i, _)| i))
+                    .or_else(|| {
+                        self.voices
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| !v.held)
+                            .min_by_key(|(_, v)| v.age)
+                            .map(|(i, _)| i)
+                    })
                     .unwrap_or_else(|| self.voices.iter().enumerate().min_by_key(|(_, v)| v.age).map_or(0, |(i, _)| i));
                 let hz = 440.0 * ((pitch - 69.0) / 12.0).exp2();
                 let voice = &mut self.voices[index];

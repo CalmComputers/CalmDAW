@@ -1,0 +1,51 @@
+# CalmDAW
+
+A sound engine for sequenced music: strips, buses and sends, CLAP plugins as instruments and effects, a metronome, a MIDI keyboard, and rendering to a file. It is a Rust library with a C interface. Music Editor (`repos\musiceditor`) is its first user; it knows nothing of notation, and nothing of the sound device. It is GPL-3.0-only, as everything of ours that loads CalmSynth is.
+
+## Layout
+
+- `engine\` - calmdaw-engine: the strips, what joins them, the two tiers that render them, the saw and the click, the tempo map, and the WAV writer. No unsafe code, no plugin formats.
+- `host\` - calmdaw-host: a CLAP plugin as the engine's `Processor`, by clack (github.com/prokopyl/clack, from git at the revision CalmSynth's plugin is built with, so both speak one CLAP).
+- `ffi\` - calmdaw: the library a program loads, `calmdaw.dll`. Every function is in `ffi\src\lib.rs` with what it does; it also opens the MIDI keyboard, by the midir crate.
+
+## The engine
+
+**Time.** The engine's clock is frames, counted from when it was made, and never goes back. Music is in beats, a beat a quarter note, from the start of what is played; the tempo map (`tempo.rs`) turns one into the other and is constant between its points. A note's frame is worked out from its beat alone, so it falls on the same frame however the blocks are cut.
+
+**Strips.** A track has an instrument (the saw until it is given a plugin) and an optional effect; a bus has inputs and an optional effect; the master is strip 0 and is always there. A strip's output goes to the master, to a bus, or nowhere. A send goes, after the fader, to any of another strip's four inputs: 0 the main one, 1 to 3 the sidechains, which is how CalmSynth's effect has them. A join that would have a strip hear itself is refused.
+
+**Every strip renders into a ring of its own,** addressed by frame, after its fader and pan. `render_until` renders a strip up to a frame: it takes the strip's lock, renders what feeds it first, then the strip. Locks are always taken from a strip toward what feeds it, so threads never wait on each other in a circle.
+
+**Two tiers.** A strip with nothing live in it is kept a lead (`LEAD_SECONDS`, 85 ms) ahead of the device by the ahead thread, the strips of one level of the graph side by side on a pool. The live strip (`set_live`: the one played by hand) and everything it feeds, which always includes the master, have a lead of nothing: the device's own callback (`Engine::read`) renders them, and finds the rest waiting in their rings. A strip that is not ready when the callback needs it is rendered there and then, so a late thread costs slack and never a hole or a shift. This is why a note played on the live strip is heard in the next block and one played elsewhere a lead late, and why a fader moved on a strip rendered ahead is heard a lead late.
+
+**Delay compensation.** A processor says how late it is. Compiling the graph (`Graph::compile`, after every change to the strips or their joins) works out, level by level, how late each strip's output is, and holds every input of a strip back to the latest of them: an edge reads its source's ring that many frames back, and an instrument is held in a delay line. The whole mix is late by the master's figure, which the beat being heard (`heard_beat`) and the metronome allow for. Quick monitoring passes over an effect on the live path that is later than 12 ms.
+
+**Playing.** `play` drops what was rendered ahead, lets every note go, and starts the song from the device's frame; nothing is rendered beforehand, and the lead builds as it plays. `stop` does the same and stops. Notes given while playing (`set_notes`) are taken up from where the strip has rendered to. A count-in is beats before the beat playing starts from, in which only the metronome's clicks fall.
+
+**The metronome** is not a strip: it is added to what the device is given, after the master, late by the mix's latency so it lines up with what is heard, and is left out of a rendering.
+
+**Rendering to a file** (`Engine::render`) is the same rendering, unthrottled, level by level on the pool; the device hears silence meanwhile. The mix's latency is left off the front. Two engines given the same things render the same samples; one engine rendered twice may not, as an instrument still dying away colours what follows.
+
+**The output never passes full scale:** what the device is given is clamped, and a sample that is not a number is silence.
+
+## Plugins
+
+A plugin has two halves. `Hosted` stays on the caller's main thread, which is CLAP's main thread: it makes the plugin, activates it, saves and loads its state, and restarts it when it asks (a change of latency, for CalmSynth). `ClapProcessor` is the half on a strip, run by whichever thread renders the strip. The plugin's requests are flags that `Hosted::tick` reads; nothing calls back into the caller.
+
+- Notes go as CLAP notes; a pitch between two keys is the nearer key with a tuning expression. CalmSynth does not yet read the tuning.
+- A plugin's ports are filled in order from the strip's inputs, so the effect's main input and sidechains are the strip's four; an instrument's inputs hear silence.
+- The host offers no thread pool, so CalmSynth runs each instance on the one thread that renders its strip.
+- Each plugin is given a block of silence when it is activated: CalmSynth does not sound a key pressed in the first block it is ever given.
+- A plugin file stays loaded for the life of the process.
+
+## Building and testing
+
+- `cargo build --release -p calmdaw` writes `target\release\calmdaw.dll`, which Music Editor's build carries.
+- `cargo test --workspace`, a second or so. The engine's tests (`engine\tests\engine.rs`) hold what matters: what the device is given is, sample for sample, what a rendering writes, with the threads falling as they may; strips late by different amounts line up; the live strip answers in a block.
+- The hosting tests (`host\tests\calmsynth.rs`) use CalmSynth's plugin where it is built, `..\CalmSynth\build\CalmSynth.clap` or the file `CALMDAW_TEST_CLAP` names, and pass having done nothing without it. They assert what holds for any init patch.
+
+## Not yet
+
+- Automation lanes and audio on a track. A track's content is notes only.
+- The engine runs for as long as it exists, silent or not; a plugin is never put to sleep.
+- Undo of anything: the engine is told what is, not what changed.

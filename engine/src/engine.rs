@@ -280,9 +280,9 @@ impl Graph {
         if to == from {
             return true;
         }
-        self.strips.iter().any(|s| {
-            (s.output == Some(to) || s.sends.iter().any(|send| send.to == to)) && self.hears(s.id, from)
-        })
+        self.strips
+            .iter()
+            .any(|s| (s.output == Some(to) || s.sends.iter().any(|send| send.to == to)) && self.hears(s.id, from))
     }
 
     fn block_transport(&self, sample_rate: f64, frame: u64) -> BlockTransport {
@@ -339,19 +339,15 @@ impl Graph {
         let mut out_latency = vec![0u32; count];
         let mut longest_delay = vec![0u32; count];
         for at in self.levels.clone().into_iter().flatten() {
-            leads[at] = if self.strips[at].live {
-                0
-            } else {
-                inputs[at].iter().map(|e| leads[e.source]).min().unwrap_or(lead)
-            };
+            leads[at] =
+                if self.strips[at].live { 0 } else { inputs[at].iter().map(|e| leads[e.source]).min().unwrap_or(lead) };
             let strip = &mut self.strips[at];
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             let instrument = state.instrument.as_ref().map(|i| i.latency());
             let effect = state.effect.as_ref().map_or(0, |e| e.latency());
             strip.bypass_effect = self.quick_monitoring && leads[at] == 0 && effect > threshold;
             let effect = if strip.bypass_effect { 0 } else { effect };
-            let arriving =
-                inputs[at].iter().map(|e| out_latency[e.source]).chain(instrument).max().unwrap_or(0);
+            let arriving = inputs[at].iter().map(|e| out_latency[e.source]).chain(instrument).max().unwrap_or(0);
             for edge in &mut inputs[at] {
                 edge.delay = arriving - out_latency[edge.source];
                 longest_delay[edge.source] = longest_delay[edge.source].max(edge.delay);
@@ -831,8 +827,8 @@ impl Engine {
         let mut state = lock(&strip.state);
         if graph.transport.playing {
             let pos = state.pos;
-            state.cursor = seq
-                .partition_point(|s| graph.transport.frame_of(&graph.tempo, self.shared.sample_rate, s.beat) < pos);
+            state.cursor =
+                seq.partition_point(|s| graph.transport.frame_of(&graph.tempo, self.shared.sample_rate, s.beat) < pos);
             state.played.push(EventKind::AllNotesOff);
         }
         state.seq = Arc::new(seq);
@@ -858,8 +854,8 @@ impl Engine {
         let mut graph = write(&self.shared.graph);
         let transport = graph.transport;
         let now = self.shared.live_pos.load(Ordering::Acquire);
-        let cursor = clicks
-            .partition_point(|c| transport.frame_of(&graph.tempo, self.shared.sample_rate, c.beat) < now);
+        let cursor =
+            clicks.partition_point(|c| transport.frame_of(&graph.tempo, self.shared.sample_rate, c.beat) < now);
         graph.click.get_mut().unwrap_or_else(|p| p.into_inner()).cursor = cursor;
         graph.clicks = clicks;
     }
