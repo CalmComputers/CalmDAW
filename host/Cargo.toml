@@ -1,0 +1,11 @@
+[package]
+name = "calmdaw-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+calmdaw-engine.workspace = true
+clack-host = { git = "https://github.com/prokopyl/clack", rev = "3f9b32dc47eeb5a500a9f589e84ee3eb20b44ae6" }
+clack-extensions = { git = "https://github.com/prokopyl/clack", rev = "3f9b32dc47eeb5a500a9f589e84ee3eb20b44ae6", features = ["clack-host", "audio-ports", "note-ports", "latency", "state", "params", "log", "track-info"] }

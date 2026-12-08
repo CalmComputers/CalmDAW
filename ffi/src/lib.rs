@@ -1,0 +1,694 @@
+//! CalmDAW as a library with a C interface, for a program in another language.
+//!
+//! Every function but [`calmdaw_read`], [`calmdaw_seek`] and [`calmdaw_bounce`] is for one
+//! thread, the caller's main thread: it is the thread CLAP plugins are made, saved and ended
+//! on. `calmdaw_read` is what the sound device calls. A function that can fail gives 0 when it
+//! did not and -1 when it did, and [`calmdaw_last_error`] then says why.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use calmdaw_engine::{Bar, ClickAt, Engine, MASTER, Note, Slot, StripId, StripKind, TempoPoint, wav::WavWriter};
+use calmdaw_host::Hosted;
+use midir::{MidiInput, MidiInputConnection};
+
+/// A note as a caller gives it: where it starts and how long it lasts, in beats, its pitch in
+/// semitones as MIDI counts keys, and its velocity from 0 to 1.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CNote {
+    pub start: f64,
+    pub length: f64,
+    pub pitch: f32,
+    pub velocity: f32,
+}
+
+/// A tempo from a beat onward, or a bar's start and length: two numbers either way.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CPair {
+    pub first: f64,
+    pub second: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CClick {
+    pub beat: f64,
+    pub accent: i32,
+}
+
+/// A key of the MIDI keyboard going down or up: the beat that was being heard, the key, its
+/// velocity from 0 to 1 (nothing for a key coming up), and whether the song was playing.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CKey {
+    pub beat: f64,
+    pub key: i32,
+    pub velocity: f32,
+    pub playing: i32,
+}
+
+/// What the keyboard's thread shares with the main thread.
+struct Keys {
+    /// The strip the keyboard plays, or -1 for none.
+    through: AtomicI32,
+    heard: Mutex<Vec<CKey>>,
+    connected: AtomicBool,
+}
+
+struct Main {
+    plugins: HashMap<(StripId, u8), Hosted>,
+    keyboard: Option<MidiInputConnection<()>>,
+    error: CString,
+}
+
+pub struct Daw {
+    engine: Arc<Engine>,
+    keys: Arc<Keys>,
+    main: RefCell<Main>,
+}
+
+impl Daw {
+    fn fail(&self, why: impl ToString) -> i32 {
+        self.main.borrow_mut().error = CString::new(why.to_string().replace('\0', " ")).unwrap_or_default();
+        -1
+    }
+
+    fn done<T>(&self, result: Result<T, impl ToString>) -> i32 {
+        match result {
+            Ok(_) => 0,
+            Err(why) => self.fail(why),
+        }
+    }
+}
+
+fn slot_of(slot: i32) -> Slot {
+    if slot == 0 { Slot::Instrument } else { Slot::Effect }
+}
+
+/// # Safety
+/// `text` is null or a C string.
+unsafe fn text_of<'a>(text: *const c_char) -> &'a str {
+    if text.is_null() {
+        return "";
+    }
+    // SAFETY: the caller's promise.
+    unsafe { CStr::from_ptr(text) }.to_str().unwrap_or("")
+}
+
+/// # Safety
+/// `items` points at `count` items, or `count` is 0.
+unsafe fn slice_of<'a, T>(items: *const T, count: usize) -> &'a [T] {
+    if items.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: the caller's promise.
+    unsafe { std::slice::from_raw_parts(items, count) }
+}
+
+/// An engine at `sample_rate`, with a master strip. Null if the rate is not one.
+#[unsafe(no_mangle)]
+pub extern "C" fn calmdaw_new(sample_rate: f64) -> *mut Daw {
+    if !(sample_rate.is_finite() && sample_rate >= 8000.0) {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(Daw {
+        engine: Arc::new(Engine::new(sample_rate, 0)),
+        keys: Arc::new(Keys {
+            through: AtomicI32::new(-1),
+            heard: Mutex::new(Vec::new()),
+            connected: AtomicBool::new(false),
+        }),
+        main: RefCell::new(Main { plugins: HashMap::new(), keyboard: None, error: CString::default() }),
+    }))
+}
+
+/// Ends the engine and every plugin on it. The device must have stopped asking first.
+///
+/// # Safety
+/// `daw` came from [`calmdaw_new`] and is not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_free(daw: *mut Daw) {
+    if daw.is_null() {
+        return;
+    }
+    // SAFETY: the caller's promise.
+    let daw = unsafe { Box::from_raw(daw) };
+    let mut main = daw.main.borrow_mut();
+    main.keyboard = None;
+    let plugins: Vec<((StripId, u8), Hosted)> = main.plugins.drain().collect();
+    for ((strip, slot), hosted) in plugins {
+        let half = daw.engine.set_processor(strip, slot_of(i32::from(slot)), None).ok().flatten();
+        hosted.close(half);
+    }
+}
+
+/// # Safety
+/// `daw` came from [`calmdaw_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_last_error(daw: *const Daw) -> *const c_char {
+    // SAFETY: the caller's promise. The text is good until the next call that fails.
+    unsafe { &*daw }.main.borrow().error.as_ptr()
+}
+
+/// What the device calls: fills `frames` with `count` frames, left and right in turn, and
+/// says how many it filled, which is all of them.
+///
+/// # Safety
+/// `user` came from [`calmdaw_new`] and `frames` has room for `count` frames of two channels.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_read(user: *mut c_void, frames: *mut f32, count: u64) -> u64 {
+    if user.is_null() || frames.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's promise.
+    let (daw, out) = unsafe { (&*(user as *const Daw), std::slice::from_raw_parts_mut(frames, count as usize * 2)) };
+    daw.engine.read(out);
+    count
+}
+
+/// The sound is live and cannot be sought: only the seek to where it is succeeds.
+///
+/// # Safety
+/// None; the arguments are not used.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_seek(_user: *mut c_void, _frame: u64) -> u32 {
+    1
+}
+
+// -- Strips ---------------------------------------------------------------------------------
+
+/// A new strip: 1 a track, 2 a bus. Its number, or -1.
+///
+/// # Safety
+/// `daw` came from [`calmdaw_new`]; so for every function below.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_add(daw: *const Daw, kind: i32) -> i32 {
+    let daw = unsafe { &*daw };
+    let kind = if kind == 2 { StripKind::Bus } else { StripKind::Track };
+    match daw.engine.add_strip(kind) {
+        Ok(id) => id as i32,
+        Err(why) => daw.fail(why),
+    }
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_remove(daw: *const Daw, strip: i32) -> i32 {
+    let daw = unsafe { &*daw };
+    match daw.engine.remove_strip(strip as StripId) {
+        Ok((instrument, effect)) => {
+            let mut main = daw.main.borrow_mut();
+            for (slot, half) in [(0u8, instrument), (1u8, effect)] {
+                match main.plugins.remove(&(strip as StripId, slot)) {
+                    Some(hosted) => hosted.close(half),
+                    None => drop(half),
+                }
+            }
+            0
+        }
+        Err(why) => daw.fail(why),
+    }
+}
+
+/// Where a strip's output goes: a strip's number, or -1 for nowhere but its sends.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_output(daw: *const Daw, strip: i32, to: i32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.set_output(strip as StripId, (to >= 0).then_some(to as StripId)))
+}
+
+/// Sends a strip to an input of another, 0 the main input and 1 to 3 the sidechains; a gain of
+/// nothing takes the send away.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_send(daw: *const Daw, strip: i32, to: i32, port: i32, gain: f32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.set_send(strip as StripId, to as StripId, port.max(0) as usize, gain))
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_gain(daw: *const Daw, strip: i32, gain: f32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.set_gain(strip as StripId, gain))
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_pan(daw: *const Daw, strip: i32, pan: f32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.set_pan(strip as StripId, pan))
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_mute(daw: *const Daw, strip: i32, mute: i32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.set_mute(strip as StripId, mute != 0))
+}
+
+/// Which strip is played by hand, or -1 for none. The MIDI keyboard plays it too.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_set_live(daw: *const Daw, strip: i32) -> i32 {
+    let daw = unsafe { &*daw };
+    let done = daw.engine.set_live((strip >= 0).then_some(strip as StripId));
+    if done.is_ok() {
+        daw.keys.through.store(strip, Ordering::Release);
+    }
+    daw.done(done)
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_set_quick_monitoring(daw: *const Daw, on: i32) {
+    unsafe { &*daw }.engine.set_quick_monitoring(on != 0);
+}
+
+// -- Plugins --------------------------------------------------------------------------------
+
+/// Puts a CLAP plugin on a strip, as its instrument (`slot` 0) or its effect (1), in place of
+/// what was there. `state`, where there is any, is loaded into it before it is heard.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `path` and `id` are C strings and `state` points at `length`
+/// bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_plugin_load(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    path: *const c_char,
+    id: *const c_char,
+    state: *const u8,
+    length: usize,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let (path, id, state) = unsafe { (text_of(path), text_of(id), slice_of(state, length)) };
+    let slot = u8::from(slot != 0);
+    let (mut hosted, half) = match Hosted::load(path, id, daw.engine.sample_rate()) {
+        Ok(loaded) => loaded,
+        Err(why) => return daw.fail(why),
+    };
+    if !state.is_empty() {
+        if let Err(why) = hosted.load_state(state) {
+            hosted.close(Some(half));
+            return daw.fail(format!("the plugin's state could not be loaded: {why}"));
+        }
+    }
+    match daw.engine.set_processor(strip as StripId, slot_of(i32::from(slot)), Some(half)) {
+        Ok(before) => {
+            let mut main = daw.main.borrow_mut();
+            match main.plugins.insert((strip as StripId, slot), hosted) {
+                Some(old) => old.close(before),
+                None => drop(before),
+            }
+            0
+        }
+        Err(why) => {
+            // The half given is gone with the refusal; the plugin is ended without it.
+            hosted.close(None);
+            daw.fail(why)
+        }
+    }
+}
+
+/// Takes the plugin off a strip: an instrument gives way to the saw, an effect to nothing.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_plugin_clear(daw: *const Daw, strip: i32, slot: i32) -> i32 {
+    let daw = unsafe { &*daw };
+    let slot = u8::from(slot != 0);
+    let before =
+        if slot == 0 { daw.engine.set_saw(strip as StripId) } else { daw.engine.set_processor(strip as StripId, Slot::Effect, None) };
+    match before {
+        Ok(before) => {
+            match daw.main.borrow_mut().plugins.remove(&(strip as StripId, slot)) {
+                Some(hosted) => hosted.close(before),
+                None => drop(before),
+            }
+            0
+        }
+        Err(why) => daw.fail(why),
+    }
+}
+
+/// A plugin's state, to keep with the song. `*bytes` is to be given back to
+/// [`calmdaw_bytes_free`] with `*length`.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `bytes` and `length` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_plugin_state(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    bytes: *mut *mut u8,
+    length: *mut usize,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let saved = match daw.main.borrow_mut().plugins.get_mut(&(strip as StripId, u8::from(slot != 0))) {
+        Some(hosted) => hosted.save_state(),
+        None => Err("there is no plugin there".to_string()),
+    };
+    match saved {
+        Ok(state) => {
+            let mut state = state.into_boxed_slice();
+            // SAFETY: the caller's promise.
+            unsafe {
+                *length = state.len();
+                *bytes = state.as_mut_ptr();
+            }
+            std::mem::forget(state);
+            0
+        }
+        Err(why) => daw.fail(why),
+    }
+}
+
+/// # Safety
+/// `bytes` and `length` are what [`calmdaw_plugin_state`] gave.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_bytes_free(bytes: *mut u8, length: usize) {
+    if !bytes.is_null() {
+        // SAFETY: the caller's promise.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, length)) });
+    }
+}
+
+/// Tells the plugins of a strip the name of their track.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `name` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_name(daw: *const Daw, strip: i32, name: *const c_char) {
+    let daw = unsafe { &*daw };
+    let name = unsafe { text_of(name) };
+    for ((at, _), hosted) in daw.main.borrow_mut().plugins.iter_mut() {
+        if *at == strip as StripId {
+            hosted.set_track_name(name);
+        }
+    }
+}
+
+/// What the main thread owes the plugins, to be called every few milliseconds. Gives 1 if a
+/// plugin's state has changed since the last call, as when its patch was edited, else 0.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_tick(daw: *const Daw) -> i32 {
+    let daw = unsafe { &*daw };
+    let mut main = daw.main.borrow_mut();
+    let (mut later, mut dirty) = (false, false);
+    for ((strip, slot), hosted) in main.plugins.iter_mut() {
+        let slot = || slot_of(i32::from(*slot));
+        later |= hosted.tick(
+            || daw.engine.set_processor(*strip, slot(), None).ok().flatten(),
+            |half| {
+                let _ = daw.engine.set_processor(*strip, slot(), Some(half));
+            },
+        );
+        dirty |= hosted.take_dirty();
+    }
+    if later {
+        daw.engine.latency_changed();
+    }
+    i32::from(dirty)
+}
+
+// -- What is played -------------------------------------------------------------------------
+
+/// # Safety
+/// As [`calmdaw_strip_add`]; `notes` points at `count` notes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_set_notes(daw: *const Daw, strip: i32, notes: *const CNote, count: usize) -> i32 {
+    let daw = unsafe { &*daw };
+    let notes: Vec<Note> = unsafe { slice_of(notes, count) }
+        .iter()
+        .map(|n| Note { start: n.start, length: n.length, pitch: n.pitch, velocity: n.velocity })
+        .collect();
+    daw.done(daw.engine.set_notes(strip as StripId, &notes))
+}
+
+/// The tempo: each pair a beat and the quarter notes a minute from it on.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `points` points at `count` pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_set_tempo(daw: *const Daw, points: *const CPair, count: usize) {
+    let daw = unsafe { &*daw };
+    let points: Vec<TempoPoint> =
+        unsafe { slice_of(points, count) }.iter().map(|p| TempoPoint { beat: p.first, bpm: p.second }).collect();
+    daw.engine.set_tempo(&points);
+}
+
+/// The bars as played: each pair the beat a bar starts on and its length in beats.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `bars` points at `count` pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_set_bars(daw: *const Daw, bars: *const CPair, count: usize) {
+    let daw = unsafe { &*daw };
+    let bars: Vec<Bar> =
+        unsafe { slice_of(bars, count) }.iter().map(|p| Bar { start: p.first, length: p.second }).collect();
+    daw.engine.set_bars(&bars);
+}
+
+/// The metronome's clicks; none is no metronome.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `clicks` points at `count` clicks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_set_clicks(daw: *const Daw, clicks: *const CClick, count: usize) {
+    let daw = unsafe { &*daw };
+    let clicks: Vec<ClickAt> =
+        unsafe { slice_of(clicks, count) }.iter().map(|c| ClickAt { beat: c.beat, accent: c.accent != 0 }).collect();
+    daw.engine.set_clicks(&clicks);
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_click_gain(daw: *const Daw, gain: f32) {
+    unsafe { &*daw }.engine.set_click_gain(gain);
+}
+
+/// Plays from `beat`, after `count_in` beats of the metronome alone.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_play(daw: *const Daw, beat: f64, count_in: f64) {
+    unsafe { &*daw }.engine.play(beat, count_in);
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_stop(daw: *const Daw) {
+    unsafe { &*daw }.engine.stop();
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_playing(daw: *const Daw) -> i32 {
+    i32::from(unsafe { &*daw }.engine.playing())
+}
+
+/// The beat being heard.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_beat(daw: *const Daw) -> f64 {
+    unsafe { &*daw }.engine.heard_beat()
+}
+
+/// A note played by hand on a strip. `id` ties [`calmdaw_note_off`] to it.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_note_on(daw: *const Daw, strip: i32, id: u32, pitch: f32, velocity: f32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.note_on(strip as StripId, id, pitch, velocity))
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_note_off(daw: *const Daw, strip: i32, id: u32, pitch: f32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.note_off(strip as StripId, id, pitch))
+}
+
+/// How late the whole mix is, in frames.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_latency(daw: *const Daw) -> u32 {
+    unsafe { &*daw }.engine.latency()
+}
+
+/// How many frames the device holds between being given a frame and sounding it.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_set_output_latency(daw: *const Daw, frames: u32) {
+    unsafe { &*daw }.engine.set_output_latency(frames);
+}
+
+/// Plays from `from` to `to`, in beats, and `tail` seconds more, into a WAV file, as fast as
+/// the machine allows. The device hears silence meanwhile. May be called from any thread, and
+/// does not return until the file is written; nothing else should be asked of the engine but
+/// [`calmdaw_read`] and [`calmdaw_tick`] until it has. Gives 0, or -1 if the file could not
+/// be written, which [`calmdaw_last_error`] does not say.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `path` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_bounce(daw: *const Daw, path: *const c_char, from: f64, to: f64, tail: f64) -> i32 {
+    let engine = unsafe { &*daw }.engine.clone();
+    let path = unsafe { text_of(path) };
+    let Ok(file) = std::fs::File::create(path) else { return -1 };
+    let Ok(mut writer) = WavWriter::new(std::io::BufWriter::new(file), engine.sample_rate() as u32) else { return -1 };
+    let mut failed = false;
+    engine.render(from, to, tail, &mut |left, right| failed |= writer.write(left, right).is_err());
+    if failed || writer.finish().is_err() { -1 } else { 0 }
+}
+
+// -- The MIDI keyboard ----------------------------------------------------------------------
+
+/// The names of the MIDI inputs, one to a line, written into `names` as a C string cut to
+/// `room` bytes. Gives how many there are.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `names` has `room` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_midi_inputs(_daw: *const Daw, names: *mut c_char, room: usize) -> i32 {
+    let Ok(input) = MidiInput::new("CalmDAW") else { return 0 };
+    let ports = input.ports();
+    let listed: Vec<String> = ports.iter().map(|p| input.port_name(p).unwrap_or_default().replace('\n', " ")).collect();
+    let text = listed.join("\n");
+    if !names.is_null() && room > 0 {
+        let bytes = &text.as_bytes()[..text.len().min(room - 1)];
+        // SAFETY: the caller's promise.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), names as *mut u8, bytes.len());
+            *names.add(bytes.len()) = 0;
+        }
+    }
+    listed.len() as i32
+}
+
+/// Opens the MIDI input of that name, or the first there is where the name is empty, in place
+/// of any open. Its keys play the live strip, and wait for [`calmdaw_midi_keys`].
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `name` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_midi_open(daw: *const Daw, name: *const c_char) -> i32 {
+    let daw = unsafe { &*daw };
+    let name = unsafe { text_of(name) };
+    daw.main.borrow_mut().keyboard = None;
+    daw.keys.connected.store(false, Ordering::Release);
+    let mut input = match MidiInput::new("CalmDAW") {
+        Ok(input) => input,
+        Err(why) => return daw.fail(why),
+    };
+    input.ignore(midir::Ignore::All);
+    let ports = input.ports();
+    let Some(port) =
+        ports.iter().find(|p| name.is_empty() || input.port_name(p).is_ok_and(|n| n == name))
+    else {
+        return daw.fail(if name.is_empty() { "there is no MIDI input".to_string() } else { format!("there is no MIDI input named {name}") });
+    };
+    let (engine, keys) = (daw.engine.clone(), daw.keys.clone());
+    let heard = move |_stamp: u64, message: &[u8], _: &mut ()| {
+        let [status, key, velocity, ..] = *message else { return };
+        let (down, up) = (status & 0xF0 == 0x90 && velocity > 0, status & 0xF0 == 0x80 || status & 0xF0 == 0x90);
+        if !down && !up {
+            return;
+        }
+        let velocity = if down { f32::from(velocity) / 127.0 } else { 0.0 };
+        let through = keys.through.load(Ordering::Acquire);
+        if through >= 0 {
+            // The key is the note's own number, so a key struck twice is one note let go once.
+            let id = 0x3f00_0000 | u32::from(key);
+            let _ = if down {
+                engine.note_on(through as StripId, id, f32::from(key), velocity)
+            } else {
+                engine.note_off(through as StripId, id, f32::from(key))
+            };
+        }
+        let playing = i32::from(engine.playing());
+        let mut waiting = keys.heard.lock().unwrap_or_else(|p| p.into_inner());
+        if waiting.len() < 65_536 {
+            waiting.push(CKey { beat: engine.heard_beat(), key: i32::from(key), velocity, playing });
+        }
+    };
+    match input.connect(port, "CalmDAW keys", heard, ()) {
+        Ok(connection) => {
+            daw.main.borrow_mut().keyboard = Some(connection);
+            daw.keys.connected.store(true, Ordering::Release);
+            0
+        }
+        Err(why) => daw.fail(why),
+    }
+}
+
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_midi_close(daw: *const Daw) {
+    let daw = unsafe { &*daw };
+    daw.main.borrow_mut().keyboard = None;
+    daw.keys.connected.store(false, Ordering::Release);
+}
+
+/// The keys that went down and up since this was last asked, oldest first, up to `room` of
+/// them. Gives how many were written.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `keys` has room for `room` keys.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_midi_keys(daw: *const Daw, keys: *mut CKey, room: usize) -> i32 {
+    let daw = unsafe { &*daw };
+    let mut waiting = daw.keys.heard.lock().unwrap_or_else(|p| p.into_inner());
+    let count = waiting.len().min(room);
+    if count > 0 && !keys.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { std::ptr::copy_nonoverlapping(waiting.as_ptr(), keys, count) };
+    }
+    waiting.drain(..count);
+    count as i32
+}
+
+/// The master strip's number, which is always 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn calmdaw_master() -> i32 {
+    MASTER as i32
+}

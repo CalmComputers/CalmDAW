@@ -1,0 +1,90 @@
+//! CalmSynth hosted, where this machine has it built: `CALMDAW_TEST_CLAP` names the file, and
+//! otherwise it is looked for in the CalmSynth checkout beside this one. Without it the tests
+//! pass having done nothing.
+
+use calmdaw_engine::*;
+use calmdaw_host::*;
+
+const RATE: f64 = 48_000.0;
+const INSTRUMENT: &str = "com.calmcomputers.calmsynth";
+const EFFECT: &str = "com.calmcomputers.calmsynth.effect";
+
+fn clap() -> Option<String> {
+    let path = std::env::var("CALMDAW_TEST_CLAP")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../CalmSynth/build/CalmSynth.clap").to_string());
+    std::path::Path::new(&path).exists().then_some(path)
+}
+
+fn rendered(engine: &Engine, to: f64, tail: f64) -> Vec<f32> {
+    let mut out = Vec::new();
+    engine.render(0.0, to, tail, &mut |left, right| {
+        for (l, r) in left.iter().zip(right) {
+            out.push(*l);
+            out.push(*r);
+        }
+    });
+    out
+}
+
+fn loudest(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |most, s| most.max(s.abs()))
+}
+
+#[test]
+fn the_file_holds_the_instrument_and_the_effect() {
+    let Some(path) = clap() else { return };
+    let ids: Vec<String> = plugins_in(&path).unwrap().into_iter().map(|(id, _)| id).collect();
+    assert!(ids.iter().any(|id| id == INSTRUMENT));
+    assert!(ids.iter().any(|id| id == EFFECT));
+}
+
+#[test]
+fn the_instrument_plays_a_track_and_the_effect_passes_it_on() {
+    let Some(path) = clap() else { return };
+    let engine = Engine::new(RATE, 0);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_notes(track, &[Note { start: 0.0, length: 1.0, pitch: 69.0, velocity: 0.8 }]).unwrap();
+
+    let (mut synth, sounding) = Hosted::load(&path, INSTRUMENT, RATE).unwrap();
+    engine.set_processor(track, Slot::Instrument, Some(sounding)).unwrap();
+    let alone = rendered(&engine, 2.0, 1.0);
+    // Whatever this machine's init patch is, it sounds while its key is held and has died away
+    // a second after.
+    let held = loudest(&alone[..48_000]);
+    assert!(held > 0.01 && held <= 1.0, "loudest {held}");
+    assert!(loudest(&alone[alone.len() - 4_800..]) < held * 0.5, "quieter once the key is up");
+
+    // A new effect passes what it hears straight on.
+    let (effect, passing) = Hosted::load(&path, EFFECT, RATE).unwrap();
+    engine.set_processor(track, Slot::Effect, Some(passing)).unwrap();
+    let through = rendered(&engine, 2.0, 1.0);
+    assert!((loudest(&through[..48_000]) - held).abs() < 0.02, "loudest {}", loudest(&through[..48_000]));
+
+    // The state is saved, and loads into another instance.
+    let state = synth.save_state().unwrap();
+    assert!(state.len() > 8);
+    let (mut second, _) = Hosted::load(&path, INSTRUMENT, RATE).unwrap();
+    second.load_state(&state).unwrap();
+
+    let effect_half = engine.set_processor(track, Slot::Effect, None).unwrap();
+    effect.close(effect_half);
+    let synth_half = engine.set_saw(track).unwrap();
+    synth.close(synth_half);
+    second.close(None);
+}
+
+#[test]
+fn the_effect_passes_the_saw_through() {
+    let Some(path) = clap() else { return };
+    let engine = Engine::new(RATE, 0);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_notes(track, &[Note { start: 0.0, length: 1.0, pitch: 69.0, velocity: 0.8 }]).unwrap();
+    let dry = rendered(&engine, 2.0, 0.1);
+    let (effect, passing) = Hosted::load(&path, EFFECT, RATE).unwrap();
+    engine.set_processor(track, Slot::Effect, Some(passing)).unwrap();
+    let wet = rendered(&engine, 2.0, 0.1);
+    assert!(loudest(&dry) > 0.01);
+    assert!((loudest(&wet) - loudest(&dry)).abs() < 1e-3, "wet {} dry {}", loudest(&wet), loudest(&dry));
+    let half = engine.set_processor(track, Slot::Effect, None).unwrap();
+    effect.close(half);
+}
