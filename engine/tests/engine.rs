@@ -206,9 +206,9 @@ fn the_metronome_counts_in_before_the_notes() {
     let track = engine.add_strip(StripKind::Track).unwrap();
     engine.set_notes(track, &[Note { start: 0.0, length: 1.0, pitch: 60.0, velocity: 1.0 }]).unwrap();
     engine.set_clicks(&[
-        ClickAt { beat: -2.0, accent: true },
-        ClickAt { beat: -1.0, accent: false },
-        ClickAt { beat: 0.0, accent: true },
+        ClickAt { beat: -2.0, kind: ClickKind::Bar },
+        ClickAt { beat: -1.0, kind: ClickKind::Beat },
+        ClickAt { beat: 0.0, kind: ClickKind::Bar },
     ]);
     engine.play(0.0, 2.0);
     let mut heard = vec![0.0; 2 * 48_000 * 2];

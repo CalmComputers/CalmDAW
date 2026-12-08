@@ -249,18 +249,20 @@ pub const CLICK_ACCENT_HZ: f32 = 1046.50;
 pub const CLICK_HZ: f32 = 523.25;
 
 /// The metronome: a sine that starts an octave up for 10 ms and dies away in about 80. A note
-/// with a velocity above a half is the first beat of a bar.
+/// with a velocity above 0.8 is the first beat of a bar, and one under a half a division of a
+/// beat, at half the level.
 pub struct Click {
     sample_rate: f32,
     hz: f32,
     phase: f32,
+    level: f32,
     /// Frames since the click began; past its length it is silent.
     age: u32,
 }
 
 impl Click {
     pub fn new(sample_rate: f64) -> Self {
-        Self { sample_rate: sample_rate as f32, hz: CLICK_HZ, phase: 0.0, age: u32::MAX }
+        Self { sample_rate: sample_rate as f32, hz: CLICK_HZ, phase: 0.0, level: 1.0, age: u32::MAX }
     }
 
     fn run(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -275,7 +277,7 @@ impl Click {
                 continue;
             }
             let hz = if self.age < high { self.hz * 2.0 } else { self.hz };
-            let out = (self.phase * std::f32::consts::TAU).sin() * decay.powi(self.age as i32) * 0.5;
+            let out = (self.phase * std::f32::consts::TAU).sin() * decay.powi(self.age as i32) * 0.5 * self.level;
             self.phase += hz / self.sample_rate;
             if self.phase >= 1.0 {
                 self.phase -= 1.0;
@@ -295,7 +297,8 @@ impl Processor for Click {
             self.run(&mut block.out.left[from..at], &mut block.out.right[from..at]);
             from = at;
             if let EventKind::NoteOn { velocity, .. } = event.kind {
-                self.hz = if velocity > 0.5 { CLICK_ACCENT_HZ } else { CLICK_HZ };
+                self.hz = if velocity > 0.8 { CLICK_ACCENT_HZ } else { CLICK_HZ };
+                self.level = if velocity < 0.5 { 0.5 } else { 1.0 };
                 self.phase = 0.0;
                 self.age = 0;
             }

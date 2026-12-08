@@ -10,7 +10,8 @@ mod tempo;
 pub mod wav;
 
 pub use engine::{
-    ClickAt, Engine, EngineError, LEAD_SECONDS, MASTER, MONITOR_THRESHOLD_SECONDS, Note, Slot, StripId, StripKind,
+    ClickAt, ClickKind, Engine, EngineError, LEAD_SECONDS, MASTER, MONITOR_THRESHOLD_SECONDS, Note, Slot, StripId,
+    StripKind,
 };
 pub use processor::{
     Block, BlockTransport, CLICK_ACCENT_HZ, CLICK_HZ, Click, Event, EventKind, INPUT_PORTS, MAX_BLOCK, Processor, Saw,

@@ -49,11 +49,20 @@ pub struct Note {
     pub velocity: f32,
 }
 
-/// A click of the metronome: its beat, and whether it is the first of its bar.
+/// How a click of the metronome sounds: the first beat of a bar is higher, and a division of a
+/// beat, where those are clicked, is quieter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickKind {
+    Division,
+    Beat,
+    Bar,
+}
+
+/// A click of the metronome: its beat, and which kind it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClickAt {
     pub beat: f64,
-    pub accent: bool,
+    pub kind: ClickKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -982,7 +991,11 @@ impl Engine {
                         if frame >= live + frames as u64 {
                             break;
                         }
-                        let velocity = if next.accent { 1.0 } else { 0.25 };
+                        let velocity = match next.kind {
+                            ClickKind::Bar => 1.0,
+                            ClickKind::Beat => 0.6,
+                            ClickKind::Division => 0.3,
+                        };
                         let kind = EventKind::NoteOn { id: 0, pitch: 0.0, velocity };
                         click.events.push(Event { at: frame.saturating_sub(live) as u32, kind });
                         click.cursor += 1;

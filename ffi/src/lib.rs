@@ -11,7 +11,9 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use calmdaw_engine::{Bar, ClickAt, Engine, MASTER, Note, Slot, StripId, StripKind, TempoPoint, wav::WavWriter};
+use calmdaw_engine::{
+    Bar, ClickAt, ClickKind, Engine, MASTER, Note, Slot, StripId, StripKind, TempoPoint, wav::WavWriter,
+};
 use calmdaw_host::Hosted;
 use midir::{MidiInput, MidiInputConnection};
 
@@ -38,7 +40,8 @@ pub struct CPair {
 #[derive(Clone, Copy)]
 pub struct CClick {
     pub beat: f64,
-    pub accent: i32,
+    /// 0 a division of a beat, 1 a beat, 2 the first beat of a bar.
+    pub kind: i32,
 }
 
 /// A key of the MIDI keyboard going down or up: the beat that was being heard, the key, its
@@ -497,8 +500,17 @@ pub unsafe extern "C" fn calmdaw_set_bars(daw: *const Daw, bars: *const CPair, c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calmdaw_set_clicks(daw: *const Daw, clicks: *const CClick, count: usize) {
     let daw = unsafe { &*daw };
-    let clicks: Vec<ClickAt> =
-        unsafe { slice_of(clicks, count) }.iter().map(|c| ClickAt { beat: c.beat, accent: c.accent != 0 }).collect();
+    let clicks: Vec<ClickAt> = unsafe { slice_of(clicks, count) }
+        .iter()
+        .map(|c| ClickAt {
+            beat: c.beat,
+            kind: match c.kind {
+                0 => ClickKind::Division,
+                1 => ClickKind::Beat,
+                _ => ClickKind::Bar,
+            },
+        })
+        .collect();
     daw.engine.set_clicks(&clicks);
 }
 
