@@ -253,3 +253,34 @@ fn quick_monitoring_passes_over_a_late_effect_on_the_live_path() {
     engine.read(&mut block);
     assert!(loudest(&block) > 0.0);
 }
+
+#[test]
+fn a_bypassed_effect_is_passed_over_and_its_lateness_with_it() {
+    let engine = Engine::new(RATE, 0);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_notes(track, &chord()).unwrap();
+    let dry = rendered(&engine, 2.0, 1.0);
+    // An effect that silences what it is given, and says it is late.
+    struct Silence;
+    impl Processor for Silence {
+        fn latency(&self) -> u32 {
+            2000
+        }
+        fn process(&mut self, block: &mut Block<'_>) {
+            block.out.clear(block.frames);
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    let other = Engine::new(RATE, 0);
+    let track = other.add_strip(StripKind::Track).unwrap();
+    other.set_notes(track, &chord()).unwrap();
+    other.set_processor(track, Slot::Effect, Some(Box::new(Silence))).unwrap();
+    assert_eq!(other.latency(), 2000);
+    other.set_bypass(track, true).unwrap();
+    assert_eq!(other.latency(), 0);
+    assert!(rendered(&other, 2.0, 1.0) == dry, "bypassed, it is as if the effect were not there");
+    other.set_bypass(track, false).unwrap();
+    assert_eq!(loudest(&rendered(&other, 2.0, 1.0)), 0.0);
+}

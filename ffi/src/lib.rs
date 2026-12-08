@@ -261,6 +261,16 @@ pub unsafe extern "C" fn calmdaw_strip_mute(daw: *const Daw, strip: i32, mute: i
     daw.done(daw.engine.set_mute(strip as StripId, mute != 0))
 }
 
+/// Whether a strip's effect is passed over.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_bypass(daw: *const Daw, strip: i32, bypass: i32) -> i32 {
+    let daw = unsafe { &*daw };
+    daw.done(daw.engine.set_bypass(strip as StripId, bypass != 0))
+}
+
 /// Which strip is played by hand, or -1 for none. The MIDI keyboard plays it too.
 ///
 /// # Safety

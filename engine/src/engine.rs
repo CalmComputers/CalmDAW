@@ -191,6 +191,8 @@ struct Strip {
     output: Option<StripId>,
     sends: Vec<SendSpec>,
     live: bool,
+    /// Whether the strip's effect is passed over, by the caller's asking.
+    bypassed: bool,
     gain: AtomicU32,
     pan: AtomicU32,
     mute: AtomicBool,
@@ -345,7 +347,7 @@ impl Graph {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             let instrument = state.instrument.as_ref().map(|i| i.latency());
             let effect = state.effect.as_ref().map_or(0, |e| e.latency());
-            strip.bypass_effect = self.quick_monitoring && leads[at] == 0 && effect > threshold;
+            strip.bypass_effect = strip.bypassed || (self.quick_monitoring && leads[at] == 0 && effect > threshold);
             let effect = if strip.bypass_effect { 0 } else { effect };
             let arriving = inputs[at].iter().map(|e| out_latency[e.source]).chain(instrument).max().unwrap_or(0);
             for edge in &mut inputs[at] {
@@ -383,6 +385,7 @@ fn new_strip(id: StripId, kind: StripKind, pos: u64, sample_rate: f64) -> Strip 
         output: (kind != StripKind::Master).then_some(MASTER),
         sends: Vec::new(),
         live: false,
+        bypassed: false,
         gain: AtomicU32::new(1.0f32.to_bits()),
         pan: AtomicU32::new(0.0f32.to_bits()),
         mute: AtomicBool::new(false),
@@ -734,6 +737,16 @@ impl Engine {
         let graph = read(&self.shared.graph);
         graph.strips[graph.index_of(id)?].mute.store(mute, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether a strip's effect is passed over: what comes in goes out as it came, and the
+    /// effect's lateness is no longer allowed for.
+    pub fn set_bypass(&self, id: StripId, bypass: bool) -> Result<(), EngineError> {
+        self.edit(|graph| {
+            let at = graph.index_of(id)?;
+            graph.strips[at].bypassed = bypass;
+            Ok(())
+        })
     }
 
     /// Which strip is played by hand, so that what is played on it is heard at once and not a
