@@ -37,6 +37,7 @@ A plugin has two halves. `Hosted` stays on the caller's main thread, which is CL
 - The host offers no thread pool, so CalmSynth runs each instance on the one thread that renders its strip.
 - Each plugin is given a block of silence when it is activated: CalmSynth does not sound a key pressed in the first block it is ever given.
 - A plugin file stays loaded for the life of the process.
+- A plugin that asks is told its track's name (`Hosted::set_track_name`, CLAP's track info), which CalmSynth takes for the instance's; and a plugin's saying its state is stale (`state.mark_dirty`) is what `calmdaw_tick` gives back, so the caller knows there is something to save.
 
 ## Building and testing
 

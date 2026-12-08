@@ -66,6 +66,12 @@ fn the_instrument_plays_a_track_and_the_effect_passes_it_on() {
     let (mut second, _) = Hosted::load(&path, INSTRUMENT, RATE).unwrap();
     second.load_state(&state).unwrap();
 
+    // The plugin is told its track's name, and what it asks of the main thread is done.
+    synth.set_track_name("Piano");
+    synth.tick(|| None, |_| {});
+    synth.set_track_name("Grand Piano");
+    synth.tick(|| None, |_| {});
+
     let effect_half = engine.set_processor(track, Slot::Effect, None).unwrap();
     effect.close(effect_half);
     let synth_half = engine.set_saw(track).unwrap();
