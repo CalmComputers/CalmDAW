@@ -398,7 +398,8 @@ pub unsafe extern "C" fn calmdaw_bytes_free(bytes: *mut u8, length: usize) {
     }
 }
 
-/// Tells the plugins of a strip the name of their track.
+/// Tells the plugins of a strip the name of their track; its effect is told the name with
+/// " effect" after it.
 ///
 /// # Safety
 /// As [`calmdaw_strip_add`]; `name` is a C string.
@@ -406,9 +407,11 @@ pub unsafe extern "C" fn calmdaw_bytes_free(bytes: *mut u8, length: usize) {
 pub unsafe extern "C" fn calmdaw_strip_name(daw: *const Daw, strip: i32, name: *const c_char) {
     let daw = unsafe { &*daw };
     let name = unsafe { text_of(name) };
-    for ((at, _), hosted) in daw.main.borrow_mut().plugins.iter_mut() {
+    for ((at, slot), hosted) in daw.main.borrow_mut().plugins.iter_mut() {
         if *at == strip as StripId {
-            hosted.set_track_name(name);
+            // The effect is told it is the effect, so that a plugin that names itself after its
+            // track, as CalmSynth does, is told apart from the track's instrument.
+            if *slot == 0 { hosted.set_track_name(name) } else { hosted.set_track_name(&format!("{name} effect")) }
         }
     }
 }
