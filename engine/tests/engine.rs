@@ -368,3 +368,38 @@ fn a_lane_moves_the_fader_and_tells_a_processor_its_parameter() {
     assert!((45..=50).contains(&told.len()), "told {} times", told.len());
     assert!(told.windows(2).all(|w| w[0].1 < w[1].1));
 }
+
+#[test]
+fn stopped_the_lanes_hold_their_values_where_the_song_is_said_to_be() {
+    // The fader, from full at the start down to nothing at the fourth beat.
+    let engine = Engine::new(RATE, 0);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_live(Some(track)).unwrap();
+    engine
+        .set_lane(
+            track,
+            LaneTarget::Gain,
+            &[
+                Point { beat: 0.0, value: 1.0, shape: Shape::Linear },
+                Point { beat: 4.0, value: 0.0, shape: Shape::Linear },
+            ],
+        )
+        .unwrap();
+    // A note held by hand is as loud as the lane has the fader where the song is.
+    let heard = |beat: f64| {
+        engine.locate(beat);
+        engine.note_on(track, 1, 60.0, 1.0).unwrap();
+        let mut block = vec![0.0; 9600];
+        engine.read(&mut block);
+        engine.read(&mut block);
+        engine.note_off(track, 1, 60.0).unwrap();
+        let level = loudest(&block);
+        let mut rest = vec![0.0; 48_000 * 2];
+        engine.read(&mut rest);
+        level
+    };
+    let (full, half, none) = (heard(0.0), heard(2.0), heard(4.0));
+    assert!(full > 0.01);
+    assert!((half / full - 0.5).abs() < 0.05, "half way down the lane is half as loud: {half} against {full}");
+    assert_eq!(none, 0.0);
+}

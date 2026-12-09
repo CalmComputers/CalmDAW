@@ -1014,6 +1014,25 @@ impl Engine {
         self.wake();
     }
 
+    /// Says where the song is while it is stopped, as the place a cursor is on: the automation
+    /// lanes hold their values there, so that what is played by hand is heard as it will be at
+    /// that place. What was rendered ahead, which is silence and what is dying away, is dropped,
+    /// so the lanes are there at once. Playing, it does nothing.
+    pub fn locate(&self, beat: f64) {
+        let mut graph = write(&self.shared.graph);
+        if graph.transport.playing || !beat.is_finite() {
+            return;
+        }
+        let live = self.shared.live_pos.load(Ordering::Acquire);
+        graph.transport.origin_beat = beat;
+        for strip in &mut graph.strips {
+            let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
+            state.pos = state.pos.min(live);
+        }
+        drop(graph);
+        self.wake();
+    }
+
     /// Stops. What was rendered ahead is dropped, and every note sounding is let go.
     pub fn stop(&self) {
         let mut graph = write(&self.shared.graph);

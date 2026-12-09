@@ -736,6 +736,16 @@ pub unsafe extern "C" fn calmdaw_play(daw: *const Daw, beat: f64, count_in: f64)
     unsafe { &*daw }.engine.play(beat, count_in);
 }
 
+/// Says where the song is while it is stopped, as the place a cursor is on, so that the
+/// automation lanes hold their values there.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_locate(daw: *const Daw, beat: f64) {
+    unsafe { &*daw }.engine.locate(beat);
+}
+
 /// # Safety
 /// As [`calmdaw_strip_add`].
 #[unsafe(no_mangle)]
