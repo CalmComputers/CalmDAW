@@ -22,6 +22,8 @@ A sound engine for sequenced music: strips, buses and sends, CLAP plugins as ins
 
 **Playing.** `play` drops what was rendered ahead, lets every note go, and starts the song from the device's frame; nothing is rendered beforehand, and the lead builds as it plays. `stop` does the same and stops. Notes given while playing (`set_notes`) are taken up from where the strip has rendered to. A count-in is beats before the beat playing starts from, in which only the metronome's clicks fall.
 
+**Automation.** A strip has a lane for each thing of its that is automated (`set_lane`): its fader, its pan, or a parameter of its instrument or effect. A lane is points in beats, and gets from each to the next by the shape of the one it leaves: holding, in a straight line, slowly at first, or slowly at the end (`value_at`). It is worked out once a block, at the block's first frame: the fader and pan move to it in a straight line over the block, as they do when set by hand, and a processor is told its parameter's value where it has moved (`Processor::set_param`), which a CLAP plugin gets as a parameter event at the block's start and smooths as it will; CalmSynth glides a rest over 5 ms. Being sequenced, a lane is followed at each strip's own place, so it lines up with the notes whichever tier the strip is in. Stopped, a lane holds its value at the beat the song is stopped on. A plugin's parameters are listed, worded and read by `Hosted::params`, `param_text`, `param_parse` and `param_value`.
+
 **The metronome** is not a strip: it is added to what the device is given, after the master, late by the mix's latency so it lines up with what is heard, and is left out of a rendering.
 
 **Rendering to a file** (`Engine::render`) is the same rendering, unthrottled, level by level on the pool; the device hears silence meanwhile. The mix's latency is left off the front. Two engines given the same things render the same samples; one engine rendered twice may not, as an instrument still dying away colours what follows.
@@ -47,6 +49,6 @@ A plugin has two halves. `Hosted` stays on the caller's main thread, which is CL
 
 ## Not yet
 
-- Automation lanes and audio on a track. A track's content is notes only.
+- Audio on a track. A track's content is notes and automation.
 - The engine runs for as long as it exists, silent or not; a plugin is never put to sleep.
 - Undo of anything: the engine is told what is, not what changed.

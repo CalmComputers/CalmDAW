@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use calmdaw_engine::{
-    Bar, ClickAt, ClickKind, Engine, MASTER, Note, Slot, StripId, StripKind, TempoPoint, wav::WavWriter,
+    Bar, ClickAt, ClickKind, Engine, LaneTarget, MASTER, Note, Point, Shape, Slot, StripId, StripKind, TempoPoint,
+    wav::WavWriter,
 };
 use calmdaw_host::Hosted;
 use midir::{MidiInput, MidiInputConnection};
@@ -42,6 +43,16 @@ pub struct CClick {
     pub beat: f64,
     /// 0 a division of a beat, 1 a beat, 2 the first beat of a bar.
     pub kind: i32,
+}
+
+/// A point of an automation lane: its beat, its value, and how the lane gets from it to the
+/// next: 0 holding, 1 in a straight line, 2 slowly at first, 3 slowly at the end.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CPoint {
+    pub beat: f64,
+    pub value: f64,
+    pub shape: i32,
 }
 
 /// A key of the MIDI keyboard going down or up: the beat that was being heard, the key, its
@@ -453,6 +464,201 @@ pub unsafe extern "C" fn calmdaw_tick(daw: *const Daw) -> i32 {
         daw.engine.latency_changed();
     }
     i32::from(dirty)
+}
+
+// -- Parameters and automation ----------------------------------------------------------------
+
+impl Daw {
+    fn with_plugin<T>(&self, strip: i32, slot: i32, ask: impl FnOnce(&mut Hosted) -> Option<T>) -> Option<T> {
+        ask(self.main.borrow_mut().plugins.get_mut(&(strip as StripId, u8::from(slot != 0)))?)
+    }
+}
+
+/// # Safety
+/// `text` has `room` bytes, or `room` is 0.
+unsafe fn write_text(text: &str, to: *mut c_char, room: usize) {
+    if to.is_null() || room == 0 {
+        return;
+    }
+    let bytes = &text.as_bytes()[..text.len().min(room - 1)];
+    // SAFETY: the caller's promise.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, bytes.len());
+        *to.add(bytes.len()) = 0;
+    }
+}
+
+/// How many parameters a strip's plugin has, hidden ones among them; 0 where it has no plugin.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_param_count(daw: *const Daw, strip: i32, slot: i32) -> i32 {
+    unsafe { &*daw }.with_plugin(strip, slot, |hosted| Some(hosted.params().len() as i32)).unwrap_or(0)
+}
+
+/// The parameter at a place in the plugin's list: the number it is known by, the least and most
+/// it goes to, whether it is hidden, and its name. Gives 0, or -1 where there is none.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; the pointers can be written, and `name` has `room` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_param_info(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    index: i32,
+    id: *mut u32,
+    min: *mut f64,
+    max: *mut f64,
+    hidden: *mut i32,
+    name: *mut c_char,
+    room: usize,
+) -> i32 {
+    let Some(param) =
+        unsafe { &*daw }.with_plugin(strip, slot, |hosted| hosted.params().into_iter().nth(index.max(0) as usize))
+    else {
+        return -1;
+    };
+    // SAFETY: the caller's promise.
+    unsafe {
+        *id = param.id;
+        *min = param.min;
+        *max = param.max;
+        *hidden = i32::from(param.hidden);
+        write_text(&param.name, name, room);
+    }
+    0
+}
+
+/// The parameter of that name among those the plugin shows: the number it is known by and the
+/// least and most it goes to. Gives 0, or -1 where it shows none of that name.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `name` is a C string and the pointers can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_param_named(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    name: *const c_char,
+    id: *mut u32,
+    min: *mut f64,
+    max: *mut f64,
+) -> i32 {
+    let name = unsafe { text_of(name) };
+    let Some(param) = unsafe { &*daw }
+        .with_plugin(strip, slot, |hosted| hosted.params().into_iter().find(|p| !p.hidden && p.name == name))
+    else {
+        return -1;
+    };
+    // SAFETY: the caller's promise.
+    unsafe {
+        *id = param.id;
+        *min = param.min;
+        *max = param.max;
+    }
+    0
+}
+
+/// A parameter's value as the plugin words it. Gives 0, or -1 where it will not say.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `text` has `room` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_param_text(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    id: u32,
+    value: f64,
+    text: *mut c_char,
+    room: usize,
+) -> i32 {
+    match unsafe { &*daw }.with_plugin(strip, slot, |hosted| hosted.param_text(id, value)) {
+        Some(said) => {
+            unsafe { write_text(&said, text, room) };
+            0
+        }
+        None => -1,
+    }
+}
+
+/// The value a parameter has for words typed. Gives 0, or -1 where the plugin does not
+/// understand them.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `text` is a C string and `value` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_param_parse(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    id: u32,
+    text: *const c_char,
+    value: *mut f64,
+) -> i32 {
+    let text = unsafe { text_of(text) };
+    match unsafe { &*daw }.with_plugin(strip, slot, |hosted| hosted.param_parse(id, text)) {
+        Some(parsed) => {
+            unsafe { *value = parsed };
+            0
+        }
+        None => -1,
+    }
+}
+
+/// A parameter's value now. Gives 0, or -1 where there is no such parameter.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `value` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_param_value(daw: *const Daw, strip: i32, slot: i32, id: u32, value: *mut f64) -> i32 {
+    match unsafe { &*daw }.with_plugin(strip, slot, |hosted| hosted.param_value(id)) {
+        Some(now) => {
+            unsafe { *value = now };
+            0
+        }
+        None => -1,
+    }
+}
+
+/// An automation lane of a strip, in place of the one it had for that target; no points takes
+/// it away. `target` is 0 for the fader, as a gain; 1 for the pan; 2 for the parameter `param`
+/// of the strip's instrument; 3 for one of its effect's.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `points` points at `count` points.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_strip_lane(
+    daw: *const Daw,
+    strip: i32,
+    target: i32,
+    param: u32,
+    points: *const CPoint,
+    count: usize,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let target = match target {
+        0 => LaneTarget::Gain,
+        1 => LaneTarget::Pan,
+        2 => LaneTarget::Instrument(param),
+        _ => LaneTarget::Effect(param),
+    };
+    let points: Vec<Point> = unsafe { slice_of(points, count) }
+        .iter()
+        .map(|p| Point {
+            beat: p.beat,
+            value: p.value,
+            shape: match p.shape {
+                0 => Shape::Hold,
+                2 => Shape::SlowStart,
+                3 => Shape::SlowEnd,
+                _ => Shape::Linear,
+            },
+        })
+        .collect();
+    daw.done(daw.engine.set_lane(strip as StripId, target, &points))
 }
 
 // -- What is played -------------------------------------------------------------------------

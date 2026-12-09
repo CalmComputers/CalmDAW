@@ -22,15 +22,17 @@ use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
 use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
 use clack_extensions::note_ports::{HostNotePorts, HostNotePortsImpl, NoteDialects, NotePortRescanFlags};
 use clack_extensions::params::{
-    HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags,
+    HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamInfoBuffer, ParamInfoFlags,
+    ParamRescanFlags, PluginParams,
 };
 use clack_extensions::state::{HostState, HostStateImpl, PluginState};
 use clack_extensions::track_info::{HostTrackInfo, HostTrackInfoImpl, PluginTrackInfo, TrackInfo, TrackInfoWriter};
 use clack_host::events::EventFlags;
 use clack_host::events::event_types::{
-    NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, TransportEvent, TransportFlags,
+    NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent, TransportFlags,
 };
 use clack_host::prelude::*;
+use clack_host::utils::Cookie;
 use clack_host::utils::{BeatTime, SecondsTime};
 
 /// What a plugin has asked of its host, from any thread, for the main thread to act on.
@@ -56,6 +58,18 @@ struct Extensions {
     latency: Option<PluginLatency>,
     state: Option<PluginState>,
     track_info: Option<PluginTrackInfo>,
+    params: Option<PluginParams>,
+}
+
+/// One of a plugin's parameters, as the plugin describes it: the number it is known by, its
+/// name, the least and most it goes to, and whether the plugin shows it at present.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub id: u32,
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    pub hidden: bool,
 }
 
 impl<'a> SharedHandler<'a> for Shared {
@@ -65,6 +79,7 @@ impl<'a> SharedHandler<'a> for Shared {
             latency: instance.get_extension(),
             state: instance.get_extension(),
             track_info: instance.get_extension(),
+            params: instance.get_extension(),
         });
     }
 
@@ -327,6 +342,47 @@ impl Hosted {
         }
     }
 
+    /// The plugin's parameters, as they are now: a plugin may name and hide them differently
+    /// as its patch changes.
+    pub fn params(&mut self) -> Vec<Param> {
+        let Some(ext) = self.extensions.params else { return Vec::new() };
+        let mut handle = self.instance.plugin_handle();
+        let mut buffer = ParamInfoBuffer::new();
+        (0..ext.count(&mut handle))
+            .filter_map(|index| {
+                let info = ext.get_info(&mut handle, index, &mut buffer)?;
+                Some(Param {
+                    id: info.id.get(),
+                    name: String::from_utf8_lossy(info.name).trim_end_matches('\0').to_string(),
+                    min: info.min_value,
+                    max: info.max_value,
+                    hidden: info.flags.contains(ParamInfoFlags::IS_HIDDEN),
+                })
+            })
+            .collect()
+    }
+
+    /// A parameter's value as the plugin words it, "1000 Hz".
+    pub fn param_text(&mut self, id: u32, value: f64) -> Option<String> {
+        let ext = self.extensions.params?;
+        let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+        let text = ext.value_to_text(&mut self.instance.plugin_handle(), ClapId::new(id), value, &mut buffer).ok()?;
+        Some(String::from_utf8_lossy(text).into_owned())
+    }
+
+    /// The value a parameter has for words the plugin understands, as typed.
+    pub fn param_parse(&mut self, id: u32, text: &str) -> Option<f64> {
+        let ext = self.extensions.params?;
+        let text = CString::new(text).ok()?;
+        ext.text_to_value(&mut self.instance.plugin_handle(), ClapId::new(id), &text)
+    }
+
+    /// A parameter's value now.
+    pub fn param_value(&mut self, id: u32) -> Option<f64> {
+        let ext = self.extensions.params?;
+        ext.get_value(&mut self.instance.plugin_handle(), ClapId::new(id))
+    }
+
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
         let ext = self.extensions.state.ok_or("the plugin keeps no state")?;
         let mut bytes = Vec::new();
@@ -363,6 +419,8 @@ pub struct ClapProcessor {
     events: EventBuffer,
     /// The keys held, each with its note's ID, so that all can be let go.
     held: Vec<(u16, u32)>,
+    /// Parameters set since the last block, each for the start of the next.
+    set: Vec<(u32, f64)>,
     steady: u64,
 }
 
@@ -380,6 +438,7 @@ impl ClapProcessor {
             asked,
             events: EventBuffer::with_capacity(256),
             held: Vec::with_capacity(64),
+            set: Vec::with_capacity(64),
             steady: 0,
         }
     }
@@ -407,6 +466,9 @@ impl Processor for ClapProcessor {
             return;
         };
         self.events.clear();
+        for (id, value) in self.set.drain(..) {
+            self.events.push(&ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), value, Cookie::empty()));
+        }
         for event in block.events {
             let at = event.at.min(frames.saturating_sub(1) as u32);
             match event.kind {
@@ -506,6 +568,15 @@ impl Processor for ClapProcessor {
                     block.out.right[..frames].copy_from_slice(&right[..frames]);
                 }
             }
+        }
+    }
+
+    fn set_param(&mut self, id: u32, value: f64) {
+        // The last value set for a parameter in a block is the one that stands.
+        if let Some(already) = self.set.iter_mut().find(|(set, _)| *set == id) {
+            already.1 = value;
+        } else if self.set.len() < self.set.capacity() {
+            self.set.push((id, value));
         }
     }
 

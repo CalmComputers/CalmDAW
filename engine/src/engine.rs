@@ -65,6 +65,63 @@ pub struct ClickAt {
     pub kind: ClickKind,
 }
 
+/// How an automation lane gets from one point to the next: the shape is the point's it leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// The point's value until the next point.
+    Hold,
+    Linear,
+    /// Slowly at first, then faster.
+    SlowStart,
+    /// Fast at first, then slowly.
+    SlowEnd,
+}
+
+/// A point of an automation lane, in beats from the start of what is played.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub beat: f64,
+    pub value: f64,
+    pub shape: Shape,
+}
+
+/// What an automation lane moves: the strip's fader, as a gain; its pan, from -1 to 1; or a
+/// parameter of its instrument or effect, by the number the processor knows it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneTarget {
+    Gain,
+    Pan,
+    Instrument(u32),
+    Effect(u32),
+}
+
+struct Lane {
+    target: LaneTarget,
+    points: Vec<Point>,
+    /// What a processor was last told, so that it is told only when the value moves.
+    sent: Option<f64>,
+}
+
+/// The value of a lane at a beat: the first point's before it, the last point's after it, and
+/// between two, on the way from the one to the next by the first's shape.
+pub fn value_at(points: &[Point], beat: f64) -> Option<f64> {
+    let next = points.partition_point(|p| p.beat <= beat);
+    let Some(from) = next.checked_sub(1).map(|i| points[i]) else {
+        return points.first().map(|p| p.value);
+    };
+    let Some(to) = points.get(next) else {
+        return Some(from.value);
+    };
+    let t = ((beat - from.beat) / (to.beat - from.beat)).clamp(0.0, 1.0);
+    let along = match from.shape {
+        Shape::Hold => 0.0,
+        Shape::Linear => t,
+        Shape::SlowStart => t * t,
+        Shape::SlowEnd => 1.0 - (1.0 - t) * (1.0 - t),
+    };
+    Some(from.value + (to.value - from.value) * along)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EngineError {
     NoSuchStrip,
@@ -184,6 +241,7 @@ struct StripState {
     cursor: usize,
     /// What a caller played by hand, heard at the start of the next block.
     played: Vec<EventKind>,
+    lanes: Vec<Lane>,
     /// The frame after the last one rendered.
     pos: u64,
     ring: Ring,
@@ -408,6 +466,7 @@ fn new_strip(id: StripId, kind: StripKind, pos: u64, sample_rate: f64) -> Strip 
             seq: Arc::new(Vec::new()),
             cursor: 0,
             played: Vec::new(),
+            lanes: Vec::new(),
             pos,
             ring: Ring::new(1024),
             instrument_delay: DelayLine::new(0),
@@ -448,10 +507,45 @@ fn render_until(shared: &Shared, graph: &Graph, at: usize, until: u64) {
 }
 
 fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut StripState, frames: usize) {
-    let StripState { instrument, effect, seq, cursor, played, pos, ring, instrument_delay, ports, out, events, gains } =
-        state;
+    let StripState {
+        instrument,
+        effect,
+        seq,
+        cursor,
+        played,
+        lanes,
+        pos,
+        ring,
+        instrument_delay,
+        ports,
+        out,
+        events,
+        gains,
+    } = state;
     let from = *pos;
     let transport = graph.block_transport(shared.sample_rate, from);
+    // The lanes, once a block: a processor is told a parameter's value where it has moved, and
+    // the fader and pan are the lane's where there is one.
+    let (mut lane_gain, mut lane_pan) = (None, None);
+    for lane in lanes.iter_mut() {
+        let Some(value) = value_at(&lane.points, transport.beat) else { continue };
+        match lane.target {
+            LaneTarget::Gain => lane_gain = Some(value as f32),
+            LaneTarget::Pan => lane_pan = Some(value as f32),
+            LaneTarget::Instrument(id) | LaneTarget::Effect(id) if lane.sent != Some(value) => {
+                let processor = if matches!(lane.target, LaneTarget::Instrument(_)) {
+                    instrument.as_mut()
+                } else {
+                    effect.as_mut()
+                };
+                if let Some(processor) = processor {
+                    processor.set_param(id, value);
+                    lane.sent = Some(value);
+                }
+            }
+            _ => {}
+        }
+    }
     for port in ports.iter_mut() {
         port.clear(frames);
     }
@@ -499,7 +593,11 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
         }
     }
     // The fader and pan, moved in a straight line over the block so a change does not click.
-    let target = gains_of(f32_of(&strip.gain), f32_of(&strip.pan), strip.mute.load(Ordering::Relaxed));
+    let target = gains_of(
+        lane_gain.unwrap_or_else(|| f32_of(&strip.gain)).max(0.0),
+        lane_pan.unwrap_or_else(|| f32_of(&strip.pan)),
+        strip.mute.load(Ordering::Relaxed),
+    );
     if gains.0.is_nan() {
         // The strip's first block: there is nothing to move from.
         *gains = target;
@@ -854,6 +952,23 @@ impl Engine {
             state.played.push(EventKind::AllNotesOff);
         }
         state.seq = Arc::new(seq);
+        Ok(())
+    }
+
+    /// An automation lane of a strip, replacing the one it had for that target; no points takes
+    /// it away. It is followed from the strip's next block, playing or stopped: stopped, a lane
+    /// holds its value at the beat the song is stopped on.
+    pub fn set_lane(&self, id: StripId, target: LaneTarget, points: &[Point]) -> Result<(), EngineError> {
+        let mut points: Vec<Point> =
+            points.iter().copied().filter(|p| p.beat.is_finite() && p.value.is_finite()).collect();
+        points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        let graph = read(&self.shared.graph);
+        let strip = &graph.strips[graph.index_of(id)?];
+        let mut state = lock(&strip.state);
+        state.lanes.retain(|lane| lane.target != target);
+        if !points.is_empty() {
+            state.lanes.push(Lane { target, points, sent: None });
+        }
         Ok(())
     }
 

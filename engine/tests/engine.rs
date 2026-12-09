@@ -284,3 +284,87 @@ fn a_bypassed_effect_is_passed_over_and_its_lateness_with_it() {
     other.set_bypass(track, false).unwrap();
     assert_eq!(loudest(&rendered(&other, 2.0, 1.0)), 0.0);
 }
+
+#[test]
+fn a_lane_gets_from_each_point_to_the_next_by_the_shape_of_the_one_it_leaves() {
+    let points = [
+        Point { beat: 0.0, value: 0.0, shape: Shape::Linear },
+        Point { beat: 4.0, value: 1.0, shape: Shape::Hold },
+        Point { beat: 6.0, value: 0.0, shape: Shape::SlowStart },
+        Point { beat: 8.0, value: 1.0, shape: Shape::SlowEnd },
+        Point { beat: 10.0, value: 0.0, shape: Shape::Linear },
+    ];
+    let at = |beat| value_at(&points, beat).unwrap();
+    assert_eq!((at(-1.0), at(0.0), at(1.0), at(3.0)), (0.0, 0.0, 0.25, 0.75));
+    // Held until the next point, then there at once.
+    assert_eq!((at(4.0), at(5.99), at(6.0)), (1.0, 1.0, 0.0));
+    // Slowly at first: a quarter of the way at the half.
+    assert_eq!(at(7.0), 0.25);
+    // Fast at first: three quarters of the way down at the half.
+    assert_eq!(at(9.0), 0.25);
+    assert_eq!((at(10.0), at(99.0)), (0.0, 0.0));
+    assert_eq!(value_at(&[], 1.0), None);
+}
+
+#[test]
+fn a_lane_moves_the_fader_and_tells_a_processor_its_parameter() {
+    // The fader, down to nothing over the first beat: the note fades with it.
+    let engine = Engine::new(RATE, 0);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_notes(track, &[Note { start: 0.0, length: 2.0, pitch: 60.0, velocity: 1.0 }]).unwrap();
+    let plain = rendered(&engine, 2.0, 0.0);
+    let faded = Engine::new(RATE, 0);
+    let track = faded.add_strip(StripKind::Track).unwrap();
+    faded.set_notes(track, &[Note { start: 0.0, length: 2.0, pitch: 60.0, velocity: 1.0 }]).unwrap();
+    faded
+        .set_lane(
+            track,
+            LaneTarget::Gain,
+            &[
+                Point { beat: 0.0, value: 1.0, shape: Shape::Linear },
+                Point { beat: 1.0, value: 0.0, shape: Shape::Linear },
+            ],
+        )
+        .unwrap();
+    let out = rendered(&faded, 2.0, 0.0);
+    let frame = |f: usize, of: &[f32]| loudest(&of[f * 2..(f + 1200) * 2]);
+    assert!(frame(1200, &out) > 0.5 * frame(1200, &plain));
+    assert!(frame(18_000, &out) < 0.4 * frame(18_000, &plain));
+    assert_eq!(loudest(&out[26_000 * 2..]), 0.0, "silent past the lane's end at nothing");
+
+    // A processor is told its parameter's value, block by block, and only as it moves.
+    struct Told(std::sync::Arc<std::sync::Mutex<Vec<(u32, f64)>>>);
+    impl Processor for Told {
+        fn process(&mut self, block: &mut Block<'_>) {
+            block.out.clear(block.frames);
+        }
+        fn set_param(&mut self, id: u32, value: f64) {
+            self.0.lock().unwrap().push((id, value));
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = Engine::new(RATE, 0);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_processor(track, Slot::Effect, Some(Box::new(Told(told.clone())))).unwrap();
+    engine
+        .set_lane(
+            track,
+            LaneTarget::Effect(7),
+            &[
+                Point { beat: 0.0, value: 0.0, shape: Shape::Linear },
+                Point { beat: 1.0, value: 1.0, shape: Shape::Hold },
+            ],
+        )
+        .unwrap();
+    rendered(&engine, 2.0, 0.0);
+    let told = told.lock().unwrap();
+    assert!(told.iter().all(|(id, _)| *id == 7));
+    assert_eq!(told.first().unwrap().1, 0.0);
+    assert_eq!(told.last().unwrap().1, 1.0);
+    // A beat is 24,000 frames, in blocks of 512: some 47 values on the way up, then none while it holds.
+    assert!((45..=50).contains(&told.len()), "told {} times", told.len());
+    assert!(told.windows(2).all(|w| w[0].1 < w[1].1));
+}

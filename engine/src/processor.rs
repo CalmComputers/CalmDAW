@@ -83,6 +83,12 @@ pub trait Processor: Send + Any {
 
     fn process(&mut self, block: &mut Block<'_>);
 
+    /// Sets one of the processor's own parameters, by the number it knows it by, from the start
+    /// of the next block: how an automation lane moves it.
+    fn set_param(&mut self, id: u32, value: f64) {
+        let _ = (id, value);
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 

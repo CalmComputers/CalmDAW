@@ -66,6 +66,17 @@ fn the_instrument_plays_a_track_and_the_effect_passes_it_on() {
     let (mut second, _) = Hosted::load(&path, INSTRUMENT, RATE).unwrap();
     second.load_state(&state).unwrap();
 
+    // The instrument's parameters: every input of the patch that is not for sound is one, named
+    // for its module and worded in its own units; the rest of the pool is hidden.
+    let params = synth.params();
+    let shown: Vec<&Param> = params.iter().filter(|p| !p.hidden).collect();
+    assert!(params.len() > 1000 && !shown.is_empty() && shown.len() < params.len());
+    let first = shown[0];
+    let said = synth.param_text(first.id, 0.5).unwrap();
+    assert!(!said.is_empty());
+    assert!(synth.param_parse(first.id, &said).is_some(), "{} reads back {said}", first.name);
+    assert!(synth.param_value(first.id).is_some());
+
     // The plugin is told its track's name, and what it asks of the main thread is done.
     synth.set_track_name("Piano");
     synth.tick(|| None, |_| {});
