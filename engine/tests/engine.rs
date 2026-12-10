@@ -449,10 +449,10 @@ fn notes_given_again_while_playing_let_go_only_what_has_gone() {
         engine.read(&mut device);
         std::mem::take(&mut *heard.lock().unwrap())
     };
-    // Both long notes struck, after the letting go of everything that playing begins with.
+    // Both long notes struck.
     let begun = take(&engine);
     let ids: Vec<u32> = begun.iter().filter_map(|h| if let Heard::On(id, _) = h { Some(*id) } else { None }).collect();
-    assert_eq!(begun, vec![Heard::All, Heard::On(ids[0], 60.0), Heard::On(ids[1], 64.0)]);
+    assert_eq!(begun, vec![Heard::On(ids[0], 60.0), Heard::On(ids[1], 64.0)]);
     assert_ne!(ids[0], ids[1]);
     // The same notes again: nothing is told the instrument.
     engine.set_notes(track, &[long(60.0), long(64.0), later]).unwrap();
@@ -476,7 +476,67 @@ fn notes_given_again_while_playing_let_go_only_what_has_gone() {
         rest.extend(take(&engine));
     }
     assert!(matches!(rest.last(), Some(Heard::On(_, pitch)) if *pitch == 72.0), "{rest:?}");
-    // Stopping lets everything go, as it always did.
+    // Stopping lets go what is sounding, each note itself: here the one just struck.
+    let Some(Heard::On(last, _)) = rest.last().copied() else { unreachable!() };
     engine.stop();
-    assert_eq!(take(&engine), vec![Heard::All]);
+    assert_eq!(take(&engine), vec![Heard::Off(last)]);
+
+    // Playing from part way through a note strikes it there (Rory, 11 December 2026: "notes
+    // that are partway through should be played"), and one that begins there is struck once.
+    engine.set_notes(track, &[long(60.0), later]).unwrap();
+    engine.play(2.0, 0.0);
+    let begun = take(&engine);
+    let Heard::On(held, _) = begun[0] else { panic!("{begun:?}") };
+    assert!(matches!(begun[..], [Heard::On(_, 60.0), Heard::On(_, 72.0)]), "{begun:?}");
+    // A jump to somewhere else in the long note leaves it sounding, and lets the other go.
+    engine.jump(1.0);
+    let jumped = take(&engine);
+    assert!(matches!(jumped[..], [Heard::Off(id)] if id != held), "{jumped:?}");
+    // A jump to where it is not lets it go; and one back into it strikes it again.
+    engine.jump(5.0);
+    assert_eq!(take(&engine), vec![Heard::Off(held)]);
+    engine.jump(3.5);
+    assert_eq!(take(&engine), vec![Heard::On(held, 60.0)]);
+    // It is let go where it ends, half a beat on: 12,000 frames.
+    let mut rest = Vec::new();
+    for _ in 0..3 {
+        rest.extend(take(&engine));
+    }
+    assert_eq!(rest, vec![Heard::Off(held)]);
+    engine.stop();
+    assert_eq!(take(&engine), vec![]);
+}
+
+/// Stopping does not cut off what was rendered ahead: that gives way, over a few milliseconds,
+/// to the notes dying away, so no frame is far from the one before it (Rory, 11 December 2026:
+/// "we should fade out gracefully").
+#[test]
+fn stopping_and_jumping_leave_no_step_in_the_sound() {
+    let engine = Engine::new(RATE, 0);
+    let live = engine.add_strip(StripKind::Track).unwrap();
+    let ahead = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_live(Some(live)).unwrap();
+    // Low and soft, so that the saw's own edge is small beside a cut.
+    engine.set_notes(ahead, &[Note { start: 0.0, length: 64.0, pitch: 36.0, velocity: 0.3 }]).unwrap();
+    engine.play(0.0, 0.0);
+    let mut heard: Vec<f32> = Vec::new();
+    let mut block = vec![0.0f32; 256];
+    let mut run = |engine: &Engine, blocks: usize, heard: &mut Vec<f32>| {
+        for _ in 0..blocks {
+            engine.read(&mut block);
+            heard.extend(block.iter().step_by(2));
+            std::thread::sleep(std::time::Duration::from_micros(300));
+        }
+    };
+    run(&engine, 300, &mut heard);
+    let step = |samples: &[f32]| samples.windows(2).fold(0.0f32, |most, pair| most.max((pair[1] - pair[0]).abs()));
+    let playing = step(&heard[heard.len() / 2..]);
+    assert!(loudest(&heard) > 0.01);
+    let from = heard.len() - 1;
+    engine.jump(32.0);
+    run(&engine, 100, &mut heard);
+    engine.stop();
+    run(&engine, 300, &mut heard);
+    assert!(step(&heard[from..]) <= playing * 1.5, "{} against {playing}", step(&heard[from..]));
+    assert!(loudest(&heard[heard.len() - 1000..]) < 1e-3, "and it dies away");
 }

@@ -736,6 +736,17 @@ pub unsafe extern "C" fn calmdaw_play(daw: *const Daw, beat: f64, count_in: f64)
     unsafe { &*daw }.engine.play(beat, count_in);
 }
 
+/// While playing, goes on from `beat` instead, at once: a note sounding that `beat` is part way
+/// through sounds on, any other sounding is let go, and one that `beat` is part way through
+/// and was not sounding is struck. Stopped, it does nothing.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_jump(daw: *const Daw, beat: f64) {
+    unsafe { &*daw }.engine.jump(beat);
+}
+
 /// Says where the song is while it is stopped, as the place a cursor is on, so that the
 /// automation lanes hold their values there.
 ///

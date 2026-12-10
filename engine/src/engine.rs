@@ -30,6 +30,10 @@ pub const LEAD_SECONDS: f64 = 0.085;
 /// The block the ahead thread renders in.
 const AHEAD_BLOCK: u64 = 256;
 
+/// How long what was rendered ahead takes to give way to what is rendered in its place, where
+/// the song stops or jumps, in seconds.
+pub const FADE_SECONDS: f64 = 0.008;
+
 /// An effect on the live path later than this is passed over while monitoring is kept quick.
 pub const MONITOR_THRESHOLD_SECONDS: f64 = 0.012;
 
@@ -244,9 +248,15 @@ struct StripState {
     notes: Vec<(Note, u32)>,
     /// The id the last new note was given.
     next_note: u32,
-    /// Notes whose letting go is passed over: given while playing, part way through, and so
-    /// never struck.
-    unstruck: Vec<u32>,
+    /// The notes of the song the instrument has been struck with and not yet let go of, each
+    /// its id and pitch. The letting go of a note that is not among them is passed over: it
+    /// was given while playing, part way through, and so never struck.
+    down: Vec<(u32, f32)>,
+    /// What was rendered ahead from the frame `fade_at`, `fade_len` frames of it, kept where
+    /// the song stopped or jumped: what is rendered in its place comes in over it.
+    fade: Stereo,
+    fade_at: u64,
+    fade_len: usize,
     /// What a caller played by hand, heard at the start of the next block.
     played: Vec<EventKind>,
     lanes: Vec<Lane>,
@@ -475,7 +485,10 @@ fn new_strip(id: StripId, kind: StripKind, pos: u64, sample_rate: f64) -> Strip 
             cursor: 0,
             notes: Vec::new(),
             next_note: 0,
-            unstruck: Vec::new(),
+            down: Vec::with_capacity(64),
+            fade: Stereo::new((FADE_SECONDS * sample_rate) as usize),
+            fade_at: 0,
+            fade_len: 0,
             played: Vec::new(),
             lanes: Vec::new(),
             pos,
@@ -525,7 +538,10 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
         cursor,
         notes: _,
         next_note: _,
-        unstruck,
+        down,
+        fade,
+        fade_at,
+        fade_len,
         played,
         lanes,
         pos,
@@ -574,13 +590,14 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
                 }
                 *cursor += 1;
                 let kind = if next.on {
+                    down.push((next.id, next.pitch));
                     EventKind::NoteOn { id: next.id, pitch: next.pitch, velocity: next.velocity }
-                } else if let Some(at) = unstruck.iter().position(|id| *id == next.id) {
-                    // It was never struck: there is nothing of it to let go.
-                    unstruck.swap_remove(at);
-                    continue;
-                } else {
+                } else if let Some(at) = down.iter().position(|(id, _)| *id == next.id) {
+                    down.swap_remove(at);
                     EventKind::NoteOff { id: next.id, pitch: next.pitch }
+                } else {
+                    // It was never struck: there is nothing of it to let go.
+                    continue;
                 };
                 events.push(Event { at: frame.saturating_sub(from) as u32, kind });
             }
@@ -629,6 +646,22 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
         out.right[i] = if r.is_finite() { r } else { 0.0 };
     }
     *gains = target;
+    // Where the song stopped or jumped, what had been rendered ahead gives way to this.
+    if *fade_len > 0 {
+        let end = *fade_at + *fade_len as u64;
+        for i in 0..frames {
+            let frame = from + i as u64;
+            if frame >= *fade_at && frame < end {
+                let at = (frame - *fade_at) as usize;
+                let t = (at + 1) as f32 / (*fade_len + 1) as f32;
+                out.left[i] = fade.left[at] * (1.0 - t) + out.left[i] * t;
+                out.right[i] = fade.right[at] * (1.0 - t) + out.right[i] * t;
+            }
+        }
+        if from + frames as u64 >= end {
+            *fade_len = 0;
+        }
+    }
     ring.write(from, &out.left[..frames], &out.right[..frames]);
     *pos = from + frames as u64;
 }
@@ -987,32 +1020,25 @@ impl Engine {
         seq.sort_by(|a, b| a.beat.total_cmp(&b.beat).then(a.on.cmp(&b.on)));
         if graph.transport.playing {
             let pos = state.pos;
+            let origin = graph.transport.origin_beat;
             let frame = |beat: f64| graph.transport.frame_of(&graph.tempo, self.shared.sample_rate, beat);
-            // Struck before here and not yet let go: what is sounding, or would be.
-            let through = |note: &Note| frame(note.start) < pos && frame(note.start + note.length.max(0.0)) >= pos;
+            // Whether a beat is behind where the strip has rendered to. A beat before the one
+            // playing began or last jumped to is, whatever frame it would be given.
+            let passed = |beat: f64| beat < origin || frame(beat) < pos;
             // What is sounding of the notes it had goes on where the note is still there and
             // still to be let go, and is let go now, itself and nothing else, where it is not:
-            // what the instrument is doing with its other notes is its own affair.
-            let mut sounding = Vec::new();
-            for (note, id) in &state.notes {
-                if !through(note) || state.unstruck.contains(id) {
-                    continue;
+            // what the instrument is doing with its other notes is its own affair. A note that
+            // is new here and part way through is not struck late, and not being down, its
+            // letting go is passed over when it comes.
+            let StripState { down, played, .. } = &mut *state;
+            down.retain(|(id, pitch)| {
+                let kept = given.iter().any(|(note, same)| same == id && !passed(note.start + note.length.max(0.0)));
+                if !kept {
+                    played.push(EventKind::NoteOff { id: *id, pitch: *pitch });
                 }
-                if given.iter().any(|(kept, same)| same == id && through(kept)) {
-                    sounding.push(*id);
-                } else {
-                    state.played.push(EventKind::NoteOff { id: *id, pitch: note.pitch });
-                }
-            }
-            // A note that is new here and part way through is not struck late; its letting go
-            // is passed over when it comes.
-            state.unstruck.clear();
-            for (note, id) in &given {
-                if through(note) && !sounding.contains(id) {
-                    state.unstruck.push(*id);
-                }
-            }
-            state.cursor = seq.partition_point(|s| frame(s.beat) < pos);
+                kept
+            });
+            state.cursor = seq.partition_point(|s| passed(s.beat));
         }
         state.seq = Arc::new(seq);
         state.notes = given;
@@ -1065,12 +1091,22 @@ impl Engine {
         self.shared.click_gain.store(gain.max(0.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// Plays from `beat`, after `count_in` beats in which only the metronome sounds.
+    /// Plays from `beat`, after `count_in` beats in which only the metronome sounds. A note
+    /// that `beat` is part way through is struck there, as hard as it is written; not after a
+    /// count-in.
     pub fn play(&self, beat: f64, count_in: f64) {
         let mut graph = write(&self.shared.graph);
         let live = self.shared.live_pos.load(Ordering::Acquire);
         graph.transport = Transport { playing: true, origin_frame: live, origin_beat: beat - count_in.max(0.0) };
-        Self::restart(&mut graph, live, beat);
+        for strip in &mut graph.strips {
+            let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
+            Self::rewind(state, live, false);
+            Self::let_go(state);
+            state.cursor = state.seq.partition_point(|s| s.beat < beat);
+            if count_in <= 0.0 {
+                Self::chase(state, beat);
+            }
+        }
         let from = beat - count_in.max(0.0);
         let cursor = graph.clicks.partition_point(|c| c.beat < from);
         graph.click.get_mut().unwrap_or_else(|p| p.into_inner()).cursor = cursor;
@@ -1097,27 +1133,93 @@ impl Engine {
         self.wake();
     }
 
-    /// Stops. What was rendered ahead is dropped, and every note sounding is let go.
-    pub fn stop(&self) {
+    /// While playing, goes on from `beat` instead, at once. A note that was sounding and that
+    /// `beat` is part way through sounds on; any other that was sounding is let go; and a note
+    /// that `beat` is part way through and that was not sounding is struck. What was rendered
+    /// ahead gives way over [`FADE_SECONDS`] to what is rendered in its place. Stopped, it does
+    /// nothing.
+    pub fn jump(&self, beat: f64) {
         let mut graph = write(&self.shared.graph);
+        if !graph.transport.playing || !beat.is_finite() {
+            return;
+        }
         let live = self.shared.live_pos.load(Ordering::Acquire);
-        let beat = self.heard_beat_in(&graph, live);
-        graph.transport = Transport { playing: false, origin_frame: live, origin_beat: beat };
-        Self::restart(&mut graph, live, f64::INFINITY);
+        graph.transport = Transport { playing: true, origin_frame: live, origin_beat: beat };
+        for strip in &mut graph.strips {
+            let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
+            Self::rewind(state, live, true);
+            state.cursor = state.seq.partition_point(|s| s.beat < beat);
+            Self::chase(state, beat);
+        }
+        let cursor = graph.clicks.partition_point(|c| c.beat < beat);
+        graph.click.get_mut().unwrap_or_else(|p| p.into_inner()).cursor = cursor;
         drop(graph);
         self.wake();
     }
 
-    /// Lets every note go, drops what was rendered ahead, and sets each track to take its
-    /// notes up from `beat`.
-    fn restart(graph: &mut Graph, live: u64, beat: f64) {
+    /// Stops. Every note of the song that is sounding is let go, to die away as the instrument
+    /// has it, and what was rendered ahead gives way over [`FADE_SECONDS`] to that. A note
+    /// played by hand is left to the hand.
+    pub fn stop(&self) {
+        let mut graph = write(&self.shared.graph);
+        let live = self.shared.live_pos.load(Ordering::Acquire);
+        let beat = self.heard_beat_in(&graph, live);
+        let was = graph.transport.playing;
+        graph.transport = Transport { playing: false, origin_frame: live, origin_beat: beat };
         for strip in &mut graph.strips {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
-            state.pos = state.pos.min(live);
-            state.cursor = state.seq.partition_point(|s| s.beat < beat);
-            state.unstruck.clear();
-            state.played.clear();
-            state.played.push(EventKind::AllNotesOff);
+            Self::rewind(state, live, was);
+            Self::let_go(state);
+        }
+        drop(graph);
+        self.wake();
+    }
+
+    /// Drops what a strip rendered past `live`, to be rendered again. With `fading`, the first
+    /// of it is kept, and what is rendered in its place comes in over it, so that the two meet
+    /// without a click.
+    fn rewind(state: &mut StripState, live: u64, fading: bool) {
+        if state.pos <= live {
+            return;
+        }
+        state.fade_len = 0;
+        if fading {
+            let frames = ((state.pos - live) as usize).min(state.fade.left.len());
+            for i in 0..frames {
+                let index = ((live + i as u64) & state.ring.mask) as usize;
+                state.fade.left[i] = state.ring.left[index];
+                state.fade.right[i] = state.ring.right[index];
+            }
+            state.fade_at = live;
+            state.fade_len = frames;
+        }
+        state.pos = live;
+    }
+
+    /// Lets go every note of the song the strip's instrument has down, each by its own id.
+    fn let_go(state: &mut StripState) {
+        let StripState { down, played, .. } = state;
+        played.extend(down.drain(..).map(|(id, pitch)| EventKind::NoteOff { id, pitch }));
+    }
+
+    /// Has the strip's instrument sounding what `beat` is part way through and nothing else of
+    /// the song: a note that is down and is such a note stays down, any other that is down is
+    /// let go, and such a note that is not down is struck.
+    fn chase(state: &mut StripState, beat: f64) {
+        let StripState { down, played, notes, .. } = state;
+        let through = |note: &Note| note.start < beat && note.start + note.length.max(0.0) > beat;
+        down.retain(|(id, pitch)| {
+            let kept = notes.iter().any(|(note, same)| same == id && through(note));
+            if !kept {
+                played.push(EventKind::NoteOff { id: *id, pitch: *pitch });
+            }
+            kept
+        });
+        for (note, id) in notes.iter().filter(|(note, _)| through(note)) {
+            if !down.iter().any(|(held, _)| held == id) {
+                played.push(EventKind::NoteOn { id: *id, pitch: note.pitch, velocity: note.velocity });
+                down.push((*id, note.pitch));
+            }
         }
     }
 
@@ -1249,6 +1351,8 @@ impl Engine {
                 let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
                 state.pos = start;
                 state.cursor = state.seq.partition_point(|s| s.beat < from);
+                state.fade_len = 0;
+                state.down.clear();
                 state.played.clear();
                 state.played.push(EventKind::AllNotesOff);
             }
@@ -1286,7 +1390,11 @@ impl Engine {
         let mut graph = write(&shared.graph);
         shared.live_pos.store(end, Ordering::Release);
         graph.transport = Transport { playing: false, origin_frame: end, origin_beat: to };
-        Self::restart(&mut graph, end, f64::INFINITY);
+        for strip in &mut graph.strips {
+            let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
+            Self::rewind(state, end, false);
+            Self::let_go(state);
+        }
         drop(graph);
         shared.offline.store(false, Ordering::Release);
         self.wake();
