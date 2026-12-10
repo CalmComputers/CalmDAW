@@ -105,3 +105,32 @@ fn the_effect_passes_the_saw_through() {
     let half = engine.set_processor(track, Slot::Effect, None).unwrap();
     effect.close(half);
 }
+
+/// Several started at once, each on a thread of its own, are each as one started by itself: its
+/// state loaded, and sounding on its strip.
+#[test]
+fn plugins_started_together_each_have_their_state_and_sound() {
+    let Some(path) = clap() else { return };
+    let (mut first, _) = Hosted::load(&path, INSTRUMENT, RATE).unwrap();
+    let state = first.save_state().unwrap();
+    let made: Vec<(Hosted, Option<Vec<u8>>)> =
+        (0..6).map(|_| (Hosted::make(&path, INSTRUMENT, RATE).unwrap(), Some(state.clone()))).collect();
+    let engine = Engine::new(RATE, 0);
+    let mut kept = Vec::new();
+    for (mut hosted, started) in start_all(made) {
+        assert_eq!(hosted.save_state().unwrap(), state);
+        let track = engine.add_strip(StripKind::Track).unwrap();
+        engine.set_notes(track, &[Note { start: 0.0, length: 1.0, pitch: 69.0, velocity: 0.8 }]).unwrap();
+        engine.set_processor(track, Slot::Instrument, Some(started.unwrap())).unwrap();
+        kept.push(hosted);
+    }
+    assert!(loudest(&rendered(&engine, 2.0, 1.0)[..48_000]) > 0.01);
+    // A state that cannot be read is said of the one it was given, and the others start.
+    let made = vec![
+        (Hosted::make(&path, INSTRUMENT, RATE).unwrap(), Some(vec![1, 2, 3])),
+        (Hosted::make(&path, INSTRUMENT, RATE).unwrap(), None),
+    ];
+    let started = start_all(made);
+    assert!(started[0].1.is_err());
+    assert!(started[1].1.is_ok());
+}

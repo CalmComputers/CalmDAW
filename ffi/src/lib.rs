@@ -76,6 +76,9 @@ struct Keys {
 
 struct Main {
     plugins: HashMap<(StripId, u8), Hosted>,
+    /// Plugins made and not yet started ([`calmdaw_plugin_prepare`]), each with its strip, its
+    /// slot and its state.
+    waiting: Vec<(StripId, u8, Hosted, Option<Vec<u8>>)>,
     keyboard: Option<MidiInputConnection<()>>,
     error: CString,
 }
@@ -90,6 +93,30 @@ impl Daw {
     fn fail(&self, why: impl ToString) -> i32 {
         self.main.borrow_mut().error = CString::new(why.to_string().replace('\0', " ")).unwrap_or_default();
         -1
+    }
+
+    /// Puts a started plugin's sounding half on its strip, and ends the plugin that was there.
+    fn install(
+        &self,
+        strip: StripId,
+        slot: u8,
+        hosted: Hosted,
+        half: Box<dyn calmdaw_engine::Processor>,
+    ) -> Result<(), String> {
+        match self.engine.set_processor(strip, slot_of(i32::from(slot)), Some(half)) {
+            Ok(before) => {
+                match self.main.borrow_mut().plugins.insert((strip, slot), hosted) {
+                    Some(old) => old.close(before),
+                    None => drop(before),
+                }
+                Ok(())
+            }
+            Err(why) => {
+                // The half given is gone with the refusal; the plugin is ended without it.
+                hosted.close(None);
+                Err(why.to_string())
+            }
+        }
     }
 
     fn done<T>(&self, result: Result<T, impl ToString>) -> i32 {
@@ -137,7 +164,12 @@ pub extern "C" fn calmdaw_new(sample_rate: f64) -> *mut Daw {
             heard: Mutex::new(Vec::new()),
             connected: AtomicBool::new(false),
         }),
-        main: RefCell::new(Main { plugins: HashMap::new(), keyboard: None, error: CString::default() }),
+        main: RefCell::new(Main {
+            plugins: HashMap::new(),
+            waiting: Vec::new(),
+            keyboard: None,
+            error: CString::default(),
+        }),
     }))
 }
 
@@ -327,31 +359,82 @@ pub unsafe extern "C" fn calmdaw_plugin_load(
     let daw = unsafe { &*daw };
     let (path, id, state) = unsafe { (text_of(path), text_of(id), slice_of(state, length)) };
     let slot = u8::from(slot != 0);
-    let (mut hosted, half) = match Hosted::load(path, id, daw.engine.sample_rate()) {
-        Ok(loaded) => loaded,
+    let mut hosted = match Hosted::make(path, id, daw.engine.sample_rate()) {
+        Ok(made) => made,
         Err(why) => return daw.fail(why),
     };
-    if !state.is_empty() {
-        if let Err(why) = hosted.load_state(state) {
-            hosted.close(Some(half));
-            return daw.fail(format!("the plugin's state could not be loaded: {why}"));
-        }
-    }
-    match daw.engine.set_processor(strip as StripId, slot_of(i32::from(slot)), Some(half)) {
-        Ok(before) => {
-            let mut main = daw.main.borrow_mut();
-            match main.plugins.insert((strip as StripId, slot), hosted) {
-                Some(old) => old.close(before),
-                None => drop(before),
-            }
-            0
-        }
+    match hosted.start(Some(state)) {
+        Ok(half) => daw.done(daw.install(strip as StripId, slot, hosted, half)),
         Err(why) => {
-            // The half given is gone with the refusal; the plugin is ended without it.
             hosted.close(None);
             daw.fail(why)
         }
     }
+}
+
+/// Makes a CLAP plugin for a strip, as [`calmdaw_plugin_load`] does, and does not start it:
+/// it is on no strip, and builds nothing, until [`calmdaw_plugins_start`], which starts every
+/// plugin so made at once. A caller with several plugins to load, as when a song is opened,
+/// makes each this way and then starts them together. The plugin is made here and now, on the
+/// main thread, so that what a plugin reads as it is made, as CalmSynth reads its instance's
+/// name from the environment, is what the caller set just before.
+///
+/// # Safety
+/// As [`calmdaw_plugin_load`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_plugin_prepare(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    path: *const c_char,
+    id: *const c_char,
+    state: *const u8,
+    length: usize,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let (path, id, state) = unsafe { (text_of(path), text_of(id), slice_of(state, length)) };
+    match Hosted::make(path, id, daw.engine.sample_rate()) {
+        Ok(made) => {
+            let state = (!state.is_empty()).then(|| state.to_vec());
+            daw.main.borrow_mut().waiting.push((strip as StripId, u8::from(slot != 0), made, state));
+            0
+        }
+        Err(why) => daw.fail(why),
+    }
+}
+
+/// Starts every plugin [`calmdaw_plugin_prepare`] made, each on a thread of its own, as many at
+/// once as the machine has processors, and puts each on its strip in place of what was there.
+/// A plugin builds what it plays as it starts and as its state is loaded, which is most of the
+/// time a song of many plugins takes to open; this returns when all are done. Where any could
+/// not be started, -1, and [`calmdaw_last_error`] says why for each, a line apiece; the rest
+/// are on their strips. The plugins are to be ones that keep nothing to the thread that made
+/// them, as CalmSynth does not (`calmdaw_host::start_all`).
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_plugins_start(daw: *const Daw) -> i32 {
+    let daw = unsafe { &*daw };
+    let waiting = std::mem::take(&mut daw.main.borrow_mut().waiting);
+    let (places, made): (Vec<(StripId, u8)>, Vec<(Hosted, Option<Vec<u8>>)>) =
+        waiting.into_iter().map(|(strip, slot, hosted, state)| ((strip, slot), (hosted, state))).unzip();
+    let mut wrong: Vec<String> = Vec::new();
+    for ((strip, slot), (hosted, started)) in places.into_iter().zip(calmdaw_host::start_all(made)) {
+        let installed = match started {
+            Ok(half) => daw.install(strip, slot, hosted, half),
+            Err(why) => {
+                hosted.close(None);
+                Err(why)
+            }
+        };
+        if let Err(why) = installed {
+            if !wrong.contains(&why) {
+                wrong.push(why);
+            }
+        }
+    }
+    if wrong.is_empty() { 0 } else { daw.fail(wrong.join("\n")) }
 }
 
 /// Takes the plugin off a strip: an instrument gives way to the saw, an effect to nothing.

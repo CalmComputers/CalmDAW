@@ -224,6 +224,16 @@ impl Hosted {
     /// Makes the plugin `id` of the file at `path`, running at `sample_rate`, and gives its two
     /// halves. The second goes on a strip.
     pub fn load(path: &str, id: &str, sample_rate: f64) -> Result<(Self, Box<dyn Processor>), String> {
+        let mut hosted = Self::make(path, id, sample_rate)?;
+        let processor = hosted.start(None)?;
+        Ok((hosted, processor))
+    }
+
+    /// Makes the plugin and does not start it: it makes no sound, and has no patch built, until
+    /// [`Hosted::start`]. Making is quick and is the main thread's; starting is where a plugin
+    /// builds what it plays, which for CalmSynth can be most of a tenth of a second, and a
+    /// caller with several to start gives each a thread ([`start_all`]).
+    pub fn make(path: &str, id: &str, sample_rate: f64) -> Result<Self, String> {
         let entry = entry(path)?;
         let id = CString::new(id).map_err(|_| "the plugin's ID has a zero in it")?;
         let info = HostInfo::new("CalmDAW", "CalmComputers", "https://rmichie.com", env!("CARGO_PKG_VERSION"))
@@ -243,8 +253,22 @@ impl Hosted {
             .ok_or("the plugin did not start")?;
         let mut hosted = Self { instance, asked, extensions, sample_rate, ports: Ports::default() };
         hosted.ports = hosted.read_ports();
-        let processor = hosted.activate()?;
-        Ok((hosted, Box::new(processor)))
+        Ok(hosted)
+    }
+
+    /// Starts a plugin made by [`Hosted::make`], loading `state` into it where there is any,
+    /// and gives the half that goes on a strip. The state is loaded once the plugin is active,
+    /// as it always was, so that a state the plugin cannot read is an error said here and not a
+    /// patch quietly replaced by the plugin's own.
+    pub fn start(&mut self, state: Option<&[u8]>) -> Result<Box<dyn Processor>, String> {
+        let processor = self.activate()?;
+        if let Some(state) = state.filter(|state| !state.is_empty()) {
+            if let Err(why) = self.load_state(state) {
+                let _ = self.instance.try_deactivate();
+                return Err(format!("the plugin's state could not be loaded: {why}"));
+            }
+        }
+        Ok(Box::new(processor))
     }
 
     fn read_ports(&mut self) -> Ports {
@@ -583,4 +607,59 @@ impl Processor for ClapProcessor {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Something handed whole from one thread to another, which never has it while the other does.
+struct Handed<T>(T);
+
+// SAFETY: see `start_all`, the one place a `Handed` is made.
+unsafe impl<T> Send for Handed<T> {}
+
+/// Starts several plugins at once ([`Hosted::start`]), each with its state, on as many threads
+/// as the machine has processors, and gives each back with its sounding half or why it has
+/// none, in the order given (Rory, 11 December 2026: a project of many heavy patches opened as
+/// slowly as their builds one after another, on one processor).
+///
+/// CLAP has a plugin's main-thread functions called from one thread, and clack holds a plugin
+/// to the thread it was made on. Here a plugin is handed to another thread for its start and
+/// handed back: no two threads ever have it at once, and this thread waits for all of them. That
+/// is sound for a plugin that keeps nothing to the thread that made it, no thread-local and no
+/// window, which is so of CalmSynth, and is what a caller promises of the plugins it gives.
+pub fn start_all(plugins: Vec<(Hosted, Option<Vec<u8>>)>) -> Vec<(Hosted, Result<Box<dyn Processor>, String>)> {
+    type Started = (Hosted, Result<Box<dyn Processor>, String>);
+    let start = |(mut hosted, state): (Hosted, Option<Vec<u8>>)| -> Started {
+        let started = hosted.start(state.as_deref());
+        (hosted, started)
+    };
+    if plugins.len() < 2 {
+        return plugins.into_iter().map(start).collect();
+    }
+    let count = plugins.len();
+    let waiting: Mutex<Vec<Option<Handed<(Hosted, Option<Vec<u8>>)>>>> =
+        Mutex::new(plugins.into_iter().map(|plugin| Some(Handed(plugin))).collect());
+    let done: Mutex<Vec<Option<Handed<Started>>>> = Mutex::new((0..count).map(|_| None).collect());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(count);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    if at >= count {
+                        break;
+                    }
+                    let Some(Handed(plugin)) = waiting.lock().unwrap_or_else(|p| p.into_inner())[at].take() else {
+                        continue;
+                    };
+                    let started = Handed(start(plugin));
+                    done.lock().unwrap_or_else(|p| p.into_inner())[at] = Some(started);
+                }
+            });
+        }
+    });
+    done.into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .into_iter()
+        .map(|started| started.expect("every plugin given was started").0)
+        .collect()
 }
