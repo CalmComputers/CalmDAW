@@ -40,6 +40,7 @@ A plugin has two halves. `Hosted` stays on the caller's main thread, which is CL
 - Each plugin is given a block of silence when it is activated: CalmSynth does not sound a key pressed in the first block it is ever given.
 - A plugin file stays loaded for the life of the process.
 - A plugin that asks is told its track's name (`Hosted::set_track_name`, CLAP's track info), which CalmSynth takes for the instance's; and a plugin's saying its state is stale (`state.mark_dirty`) is what `calmdaw_tick` gives back, so the caller knows there is something to save.
+- A state can be loaded into a plugin that is on a strip already and goes on sounding (`calmdaw_plugin_set_state`; Rory, 11 December 2026, for Music Editor's tracks that have the same instrument, each a plugin of its own given the other's state as that changes). CalmSynth replaces its patch at once, and a note it was sounding starts afresh in the new patch.
 
 ## Building and testing
 

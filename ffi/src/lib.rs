@@ -412,6 +412,30 @@ pub unsafe extern "C" fn calmdaw_plugin_state(
     }
 }
 
+/// Loads a state into the plugin that is on a strip, which goes on sounding: what
+/// [`calmdaw_plugin_state`] gave of another plugin of its kind, as where two tracks are to
+/// have the same patch. The plugin makes of it what it makes of any state loaded while it
+/// plays; CalmSynth replaces its patch at once.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `state` points at `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_plugin_set_state(
+    daw: *const Daw,
+    strip: i32,
+    slot: i32,
+    state: *const u8,
+    length: usize,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let state = unsafe { slice_of(state, length) };
+    let loaded = match daw.main.borrow_mut().plugins.get_mut(&(strip as StripId, u8::from(slot != 0))) {
+        Some(hosted) => hosted.load_state(state),
+        None => Err("there is no plugin there".to_string()),
+    };
+    daw.done(loaded)
+}
+
 /// # Safety
 /// `bytes` and `length` are what [`calmdaw_plugin_state`] gave.
 #[unsafe(no_mangle)]
