@@ -239,6 +239,14 @@ struct StripState {
     effect: Option<Box<dyn Processor>>,
     seq: Arc<Vec<Seq>>,
     cursor: usize,
+    /// The notes the strip was last given, each with the id it is struck and let go by: a note
+    /// that is in what it is given next keeps its id, so that what is sounding of it goes on.
+    notes: Vec<(Note, u32)>,
+    /// The id the last new note was given.
+    next_note: u32,
+    /// Notes whose letting go is passed over: given while playing, part way through, and so
+    /// never struck.
+    unstruck: Vec<u32>,
     /// What a caller played by hand, heard at the start of the next block.
     played: Vec<EventKind>,
     lanes: Vec<Lane>,
@@ -465,6 +473,9 @@ fn new_strip(id: StripId, kind: StripKind, pos: u64, sample_rate: f64) -> Strip 
             effect: None,
             seq: Arc::new(Vec::new()),
             cursor: 0,
+            notes: Vec::new(),
+            next_note: 0,
+            unstruck: Vec::new(),
             played: Vec::new(),
             lanes: Vec::new(),
             pos,
@@ -512,6 +523,9 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
         effect,
         seq,
         cursor,
+        notes: _,
+        next_note: _,
+        unstruck,
         played,
         lanes,
         pos,
@@ -558,13 +572,17 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
                 if frame >= from + frames as u64 {
                     break;
                 }
+                *cursor += 1;
                 let kind = if next.on {
                     EventKind::NoteOn { id: next.id, pitch: next.pitch, velocity: next.velocity }
+                } else if let Some(at) = unstruck.iter().position(|id| *id == next.id) {
+                    // It was never struck: there is nothing of it to let go.
+                    unstruck.swap_remove(at);
+                    continue;
                 } else {
                     EventKind::NoteOff { id: next.id, pitch: next.pitch }
                 };
                 events.push(Event { at: frame.saturating_sub(from) as u32, kind });
-                *cursor += 1;
             }
         }
         let silence = &ports[1..];
@@ -934,24 +952,70 @@ impl Engine {
     /// and the new notes are taken up from where the strip has rendered to; a note already
     /// begun is not begun again.
     pub fn set_notes(&self, id: StripId, notes: &[Note]) -> Result<(), EngineError> {
-        let mut seq = Vec::with_capacity(notes.len() * 2);
-        for (i, note) in notes.iter().enumerate() {
-            let id = 0x8000_0000 | i as u32;
-            seq.push(Seq { beat: note.start, on: true, id, pitch: note.pitch, velocity: note.velocity });
-            seq.push(Seq { beat: note.start + note.length.max(0.0), on: false, id, pitch: note.pitch, velocity: 0.0 });
-        }
-        // By time, a note's end ahead of another's start on the same beat.
-        seq.sort_by(|a, b| a.beat.total_cmp(&b.beat).then(a.on.cmp(&b.on)));
         let graph = read(&self.shared.graph);
         let strip = &graph.strips[graph.index_of(id)?];
         let mut state = lock(&strip.state);
+        let state = &mut *state;
+        // A note is the note it was where it is struck on the same beat, at the same pitch, as
+        // hard: it keeps its id, however long it now is. Any other is new, with an id no note
+        // of the strip has had.
+        let same = |note: &Note| (note.start.to_bits(), note.pitch.to_bits(), note.velocity.to_bits());
+        let mut had: std::collections::HashMap<_, Vec<u32>> = std::collections::HashMap::new();
+        for (note, id) in &state.notes {
+            had.entry(same(note)).or_default().push(*id);
+        }
+        let mut given = Vec::with_capacity(notes.len());
+        for note in notes {
+            let id = had.get_mut(&same(note)).and_then(Vec::pop).unwrap_or_else(|| {
+                state.next_note = state.next_note.wrapping_add(1) & 0x7FFF_FFFF;
+                0x8000_0000 | state.next_note
+            });
+            given.push((*note, id));
+        }
+        let mut seq = Vec::with_capacity(given.len() * 2);
+        for (note, id) in &given {
+            seq.push(Seq { beat: note.start, on: true, id: *id, pitch: note.pitch, velocity: note.velocity });
+            seq.push(Seq {
+                beat: note.start + note.length.max(0.0),
+                on: false,
+                id: *id,
+                pitch: note.pitch,
+                velocity: 0.0,
+            });
+        }
+        // By time, a note's end ahead of another's start on the same beat.
+        seq.sort_by(|a, b| a.beat.total_cmp(&b.beat).then(a.on.cmp(&b.on)));
         if graph.transport.playing {
             let pos = state.pos;
-            state.cursor =
-                seq.partition_point(|s| graph.transport.frame_of(&graph.tempo, self.shared.sample_rate, s.beat) < pos);
-            state.played.push(EventKind::AllNotesOff);
+            let frame = |beat: f64| graph.transport.frame_of(&graph.tempo, self.shared.sample_rate, beat);
+            // Struck before here and not yet let go: what is sounding, or would be.
+            let through = |note: &Note| frame(note.start) < pos && frame(note.start + note.length.max(0.0)) >= pos;
+            // What is sounding of the notes it had goes on where the note is still there and
+            // still to be let go, and is let go now, itself and nothing else, where it is not:
+            // what the instrument is doing with its other notes is its own affair.
+            let mut sounding = Vec::new();
+            for (note, id) in &state.notes {
+                if !through(note) || state.unstruck.contains(id) {
+                    continue;
+                }
+                if given.iter().any(|(kept, same)| same == id && through(kept)) {
+                    sounding.push(*id);
+                } else {
+                    state.played.push(EventKind::NoteOff { id: *id, pitch: note.pitch });
+                }
+            }
+            // A note that is new here and part way through is not struck late; its letting go
+            // is passed over when it comes.
+            state.unstruck.clear();
+            for (note, id) in &given {
+                if through(note) && !sounding.contains(id) {
+                    state.unstruck.push(*id);
+                }
+            }
+            state.cursor = seq.partition_point(|s| frame(s.beat) < pos);
         }
         state.seq = Arc::new(seq);
+        state.notes = given;
         Ok(())
     }
 
@@ -1051,6 +1115,7 @@ impl Engine {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             state.pos = state.pos.min(live);
             state.cursor = state.seq.partition_point(|s| s.beat < beat);
+            state.unstruck.clear();
             state.played.clear();
             state.played.push(EventKind::AllNotesOff);
         }

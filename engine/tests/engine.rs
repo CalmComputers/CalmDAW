@@ -403,3 +403,80 @@ fn stopped_the_lanes_hold_their_values_where_the_song_is_said_to_be() {
     assert!((half / full - 0.5).abs() < 0.05, "half way down the lane is half as loud: {half} against {full}");
     assert_eq!(none, 0.0);
 }
+
+/// Given its notes again while it plays, a strip lets go of nothing that is still among them:
+/// a note keeps its id, so what is sounding of it goes on, and only a note that is gone or
+/// changed is let go, itself and no other (Rory, 10 December 2026: "we should send a note off
+/// for that specific one ... a generational kind of thing"). Until then every sounding note
+/// was let go whenever a strip was given notes.
+#[test]
+fn notes_given_again_while_playing_let_go_only_what_has_gone() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Heard {
+        On(u32, f32),
+        Off(u32),
+        All,
+    }
+    struct Listens(std::sync::Arc<std::sync::Mutex<Vec<Heard>>>);
+    impl Processor for Listens {
+        fn process(&mut self, block: &mut Block<'_>) {
+            let mut heard = self.0.lock().unwrap();
+            for event in block.events.iter() {
+                heard.push(match event.kind {
+                    EventKind::NoteOn { id, pitch, .. } => Heard::On(id, pitch),
+                    EventKind::NoteOff { id, .. } => Heard::Off(id),
+                    _ => Heard::All,
+                });
+            }
+            block.out.clear(block.frames);
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = Engine::new(RATE, 0);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_processor(track, Slot::Instrument, Some(Box::new(Listens(heard.clone())))).unwrap();
+    // Live, so that it is rendered as the device asks and no further.
+    engine.set_live(Some(track)).unwrap();
+    let long = |pitch: f32| Note { start: 0.0, length: 4.0, pitch, velocity: 0.8 };
+    let later = Note { start: 2.0, length: 1.0, pitch: 72.0, velocity: 0.8 };
+    engine.set_notes(track, &[long(60.0), long(64.0), later]).unwrap();
+    engine.play(0.0, 0.0);
+    let mut device = vec![0.0f32; 2 * 4800];
+    let mut take = |engine: &Engine| {
+        engine.read(&mut device);
+        std::mem::take(&mut *heard.lock().unwrap())
+    };
+    // Both long notes struck, after the letting go of everything that playing begins with.
+    let begun = take(&engine);
+    let ids: Vec<u32> = begun.iter().filter_map(|h| if let Heard::On(id, _) = h { Some(*id) } else { None }).collect();
+    assert_eq!(begun, vec![Heard::All, Heard::On(ids[0], 60.0), Heard::On(ids[1], 64.0)]);
+    assert_ne!(ids[0], ids[1]);
+    // The same notes again: nothing is told the instrument.
+    engine.set_notes(track, &[long(60.0), long(64.0), later]).unwrap();
+    assert_eq!(take(&engine), vec![]);
+    // One made shorter, to end later on: it sounds on, and is let go when its new end comes.
+    engine.set_notes(track, &[Note { length: 1.0, ..long(60.0) }, long(64.0), later]).unwrap();
+    assert_eq!(take(&engine), vec![]);
+    // One gone, and a note that is new and part way through: the one is let go, itself, and
+    // the other is not struck late, nor let go when its end comes.
+    let new = Note { start: 0.1, length: 2.0, pitch: 67.0, velocity: 0.8 };
+    engine.set_notes(track, &[Note { length: 1.0, ..long(60.0) }, new, later]).unwrap();
+    assert_eq!(take(&engine), vec![Heard::Off(ids[1])]);
+    // A beat is 24,000 frames: the shortened note is let go there, by the id it was struck by.
+    let mut rest = Vec::new();
+    for _ in 0..4 {
+        rest.extend(take(&engine));
+    }
+    assert_eq!(rest, vec![Heard::Off(ids[0])]);
+    // A note not yet come to keeps its place: struck on its beat, at 48,000 frames.
+    for _ in 0..6 {
+        rest.extend(take(&engine));
+    }
+    assert!(matches!(rest.last(), Some(Heard::On(_, pitch)) if *pitch == 72.0), "{rest:?}");
+    // Stopping lets everything go, as it always did.
+    engine.stop();
+    assert_eq!(take(&engine), vec![Heard::All]);
+}

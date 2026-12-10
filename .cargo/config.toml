@@ -4,3 +4,11 @@
 # sample: the instructions round exactly as the library does, and v2 has no fused multiply-add.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+# Ten jobs at once, and ten tests, not every thread the machine has: with all of them busy the
+# screen reader cannot get a word in (Rory, 10 December 2026).
+[build]
+jobs = 10
+
+[env]
+RUST_TEST_THREADS = "10"
