@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use calmdaw_engine::{
-    Bar, ClickAt, ClickKind, Engine, LaneTarget, MASTER, Note, Op, Point, Shape, Slot, Sound, Statement, StripId,
+    Bar, ClickAt, ClickKind, Engine, LaneTarget, MASTER, Note, Op, Play, Point, Shape, Slot, Sound, Statement, StripId,
     StripKind, TempoPoint, compile,
     wav::{WavWriter, read_wav, write_wav},
 };
@@ -58,15 +58,20 @@ pub struct CPoint {
 
 /// A statement of a track's sound: when it is, in seconds from where the sound starts as it is
 /// heard; its value; what it does, 0 a volume, whose value is a gain, 1 a rate, 2 a reverse, 3 a
-/// repeat, whose value is how many times, 4 an end, 5 a resync; and for a volume or a rate how
-/// the curve gets from it to the next, as a [`CPoint`]'s shape.
+/// play, whose value is how many times, 4 an end, 5 a resync; and for a volume or a rate how
+/// the curve gets from it to the next, as a [`CPoint`]'s shape. A play is of the stretch
+/// `from` to `to`, in seconds as `at` is, `to` being no number where it has no end; its `flags`
+/// are 1 for backwards and 2 for the sound itself and not what is heard of it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CStatement {
     pub at: f64,
     pub value: f64,
+    pub from: f64,
+    pub to: f64,
     pub kind: i32,
     pub shape: i32,
+    pub flags: i32,
 }
 
 fn shape_of(shape: i32) -> Shape {
@@ -826,6 +831,39 @@ pub unsafe extern "C" fn calmdaw_sound_load(daw: *const Daw, path: *const c_char
     id
 }
 
+/// A sound from frames already read, as by a caller that can read files this library cannot:
+/// `frames` frames of `channels` channels in turn, at `rate` frames a second. One channel is
+/// heard on both sides; of more than two, the first two are kept. Its number, or -1.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `samples` points at `frames` times `channels` samples.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_sound_new(
+    daw: *const Daw,
+    rate: f64,
+    channels: i32,
+    samples: *const f32,
+    frames: usize,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    if !(rate.is_finite() && rate >= 1.0) || channels < 1 {
+        return daw.fail("it is not sound");
+    }
+    let channels = channels as usize;
+    let samples = unsafe { slice_of(samples, frames * channels) };
+    let tidy = |sample: f32| if sample.is_finite() { sample } else { 0.0 };
+    let sound = Sound {
+        rate,
+        left: samples.chunks_exact(channels).map(|frame| tidy(frame[0])).collect(),
+        right: samples.chunks_exact(channels).map(|frame| tidy(frame[channels.min(2) - 1])).collect(),
+    };
+    let mut main = daw.main.borrow_mut();
+    let id = main.next_sound;
+    main.next_sound += 1;
+    main.sounds.insert(id, Arc::new(sound));
+    id
+}
+
 /// Forgets a sound. A track that has it goes on having it.
 ///
 /// # Safety
@@ -861,7 +899,13 @@ pub unsafe extern "C" fn calmdaw_clip_set(
                 0 => Op::Volume(s.value),
                 1 => Op::Rate(s.value),
                 2 => Op::Reverse,
-                3 => Op::Repeat(s.value),
+                3 => Op::Play(Play {
+                    from: s.from,
+                    to: s.to.is_finite().then_some(s.to),
+                    times: s.value,
+                    backwards: s.flags & 1 != 0,
+                    original: s.flags & 2 != 0,
+                }),
                 4 => Op::End,
                 _ => Op::Resync,
             },
