@@ -540,3 +540,57 @@ fn stopping_and_jumping_leave_no_step_in_the_sound() {
     assert!(step(&heard[from..]) <= playing * 1.5, "{} against {playing}", step(&heard[from..]));
     assert!(loudest(&heard[heard.len() - 1000..]) < 1e-3, "and it dies away");
 }
+
+// -- Audio on a track -------------------------------------------------------------------------
+
+/// The fader and pan at rest are 1 but for the last bit of a float.
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// A second of a sound that is 0.25 on the left and -0.25 on the right throughout.
+fn level() -> std::sync::Arc<Sound> {
+    std::sync::Arc::new(Sound { rate: RATE, left: vec![0.25; RATE as usize], right: vec![-0.25; RATE as usize] })
+}
+
+#[test]
+fn a_sound_on_a_track_is_heard_from_its_beat_for_as_long_as_it_lasts() {
+    let engine = Engine::new(RATE, 2);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    // At 120 to the minute a beat is half a second: the sound is from 0.5 s to 1.5 s.
+    engine.set_clip(track, 1, 1.0, level()).unwrap();
+    let out = rendered(&engine, 4.0, 0.0);
+    let frame = |seconds: f64| (seconds * RATE) as usize * 2;
+    assert_eq!(loudest(&out[..frame(0.5)]), 0.0);
+    assert!(close(out[frame(0.5)], 0.25) && close(out[frame(0.5) + 1], -0.25));
+    assert!(close(out[frame(1.5) - 2], 0.25) && close(out[frame(1.5) - 1], -0.25));
+    assert_eq!(loudest(&out[frame(1.5)..]), 0.0);
+}
+
+#[test]
+fn played_from_part_way_through_a_sound_it_is_heard_from_there() {
+    let engine = Engine::new(RATE, 2);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    let ramp: Vec<f32> = (0..RATE as usize).map(|i| i as f32 / RATE as f32).collect();
+    engine.set_clip(track, 1, 0.0, std::sync::Arc::new(Sound { rate: RATE, left: ramp.clone(), right: ramp })).unwrap();
+    let mut out = Vec::new();
+    engine.render(1.0, 2.0, 0.0, &mut |left, _| out.extend_from_slice(left));
+    // A beat in is half a second in.
+    assert!(close(out[0], 0.5), "{}", out[0]);
+    assert!(close(out[100], 0.5 + 100.0 / RATE as f32));
+}
+
+#[test]
+fn a_sound_put_in_place_of_another_is_the_one_heard_and_one_taken_off_is_not() {
+    let engine = Engine::new(RATE, 2);
+    let track = engine.add_strip(StripKind::Track).unwrap();
+    engine.set_clip(track, 1, 0.0, level()).unwrap();
+    let quiet = std::sync::Arc::new(Sound { rate: RATE, left: vec![0.125; 100], right: vec![0.125; 100] });
+    assert!(engine.set_clip(track, 1, 0.0, quiet).unwrap().is_some());
+    assert_eq!(engine.clip(track, 1).unwrap().frames(), 100);
+    assert!(close(loudest(&rendered(&engine, 1.0, 0.0)), 0.125));
+    assert!(engine.remove_clip(track, 1).unwrap().is_some());
+    assert_eq!(loudest(&rendered(&engine, 1.0, 0.0)), 0.0);
+    // The master and a bus have no sounds of their own.
+    assert!(engine.set_clip(MASTER, 1, 0.0, level()).is_err());
+}

@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use calmdaw_engine::{
-    Bar, ClickAt, ClickKind, Engine, LaneTarget, MASTER, Note, Point, Shape, Slot, StripId, StripKind, TempoPoint,
-    wav::WavWriter,
+    Bar, ClickAt, ClickKind, Engine, LaneTarget, MASTER, Note, Op, Point, Shape, Slot, Sound, Statement, StripId,
+    StripKind, TempoPoint, compile,
+    wav::{WavWriter, read_wav, write_wav},
 };
 use calmdaw_host::Hosted;
 use midir::{MidiInput, MidiInputConnection};
@@ -55,6 +56,28 @@ pub struct CPoint {
     pub shape: i32,
 }
 
+/// A statement of a track's sound: when it is, in seconds from where the sound starts as it is
+/// heard; its value; what it does, 0 a volume, whose value is a gain, 1 a rate, 2 a reverse, 3 a
+/// repeat, whose value is how many times, 4 an end, 5 a resync; and for a volume or a rate how
+/// the curve gets from it to the next, as a [`CPoint`]'s shape.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CStatement {
+    pub at: f64,
+    pub value: f64,
+    pub kind: i32,
+    pub shape: i32,
+}
+
+fn shape_of(shape: i32) -> Shape {
+    match shape {
+        0 => Shape::Hold,
+        2 => Shape::SlowStart,
+        3 => Shape::SlowEnd,
+        _ => Shape::Linear,
+    }
+}
+
 /// A key of the MIDI keyboard going down or up: the beat that was being heard, the key, its
 /// velocity from 0 to 1 (nothing for a key coming up), and whether the song was playing.
 #[repr(C)]
@@ -80,12 +103,22 @@ struct Main {
     /// slot and its state.
     waiting: Vec<(StripId, u8, Hosted, Option<Vec<u8>>)>,
     keyboard: Option<MidiInputConnection<()>>,
+    /// The sounds read from files, each by the number it was given.
+    sounds: HashMap<i32, Arc<Sound>>,
+    next_sound: i32,
+    /// The threads reading sounds through their statements.
+    compiling: Vec<std::thread::JoinHandle<()>>,
     error: CString,
 }
+
+/// Which asking each sound of each track was last made by: a thread that has read a sound
+/// through its statements puts it on its track only if nothing has asked again since.
+type Asked = Arc<Mutex<HashMap<(StripId, u32), u64>>>;
 
 pub struct Daw {
     engine: Arc<Engine>,
     keys: Arc<Keys>,
+    asked: Asked,
     main: RefCell<Main>,
 }
 
@@ -164,10 +197,14 @@ pub extern "C" fn calmdaw_new(sample_rate: f64) -> *mut Daw {
             heard: Mutex::new(Vec::new()),
             connected: AtomicBool::new(false),
         }),
+        asked: Asked::default(),
         main: RefCell::new(Main {
             plugins: HashMap::new(),
             waiting: Vec::new(),
             keyboard: None,
+            sounds: HashMap::new(),
+            next_sound: 1,
+            compiling: Vec::new(),
             error: CString::default(),
         }),
     }))
@@ -186,6 +223,9 @@ pub unsafe extern "C" fn calmdaw_free(daw: *mut Daw) {
     let daw = unsafe { Box::from_raw(daw) };
     let mut main = daw.main.borrow_mut();
     main.keyboard = None;
+    for thread in main.compiling.drain(..) {
+        let _ = thread.join();
+    }
     let plugins: Vec<((StripId, u8), Hosted)> = main.plugins.drain().collect();
     for ((strip, slot), hosted) in plugins {
         let half = daw.engine.set_processor(strip, slot_of(i32::from(slot)), None).ok().flatten();
@@ -247,6 +287,7 @@ pub unsafe extern "C" fn calmdaw_strip_add(daw: *const Daw, kind: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calmdaw_strip_remove(daw: *const Daw, strip: i32) -> i32 {
     let daw = unsafe { &*daw };
+    daw.asked.lock().unwrap_or_else(|p| p.into_inner()).retain(|(of, _), _| *of != strip as StripId);
     match daw.engine.remove_strip(strip as StripId) {
         Ok((instrument, effect)) => {
             let mut main = daw.main.borrow_mut();
@@ -754,18 +795,159 @@ pub unsafe extern "C" fn calmdaw_strip_lane(
     };
     let points: Vec<Point> = unsafe { slice_of(points, count) }
         .iter()
-        .map(|p| Point {
-            beat: p.beat,
-            value: p.value,
-            shape: match p.shape {
-                0 => Shape::Hold,
-                2 => Shape::SlowStart,
-                3 => Shape::SlowEnd,
-                _ => Shape::Linear,
-            },
-        })
+        .map(|p| Point { beat: p.beat, value: p.value, shape: shape_of(p.shape) })
         .collect();
     daw.done(daw.engine.set_lane(strip as StripId, target, &points))
+}
+
+// -- Audio on a track -------------------------------------------------------------------------
+
+/// Reads a WAV file as a sound to put on tracks. Its number, with how many seconds it lasts
+/// written to `seconds`, or -1.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `path` is a C string and `seconds` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_sound_load(daw: *const Daw, path: *const c_char, seconds: *mut f64) -> i32 {
+    let daw = unsafe { &*daw };
+    let path = unsafe { text_of(path) };
+    let sound = match std::fs::read(path).map_err(|why| why.to_string()).and_then(|bytes| read_wav(&bytes)) {
+        Ok(sound) => sound,
+        Err(why) => return daw.fail(why),
+    };
+    if !seconds.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { *seconds = sound.seconds() };
+    }
+    let mut main = daw.main.borrow_mut();
+    let id = main.next_sound;
+    main.next_sound += 1;
+    main.sounds.insert(id, Arc::new(sound));
+    id
+}
+
+/// Forgets a sound. A track that has it goes on having it.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_sound_free(daw: *const Daw, sound: i32) {
+    unsafe { &*daw }.main.borrow_mut().sounds.remove(&sound);
+}
+
+/// Puts a sound on a track, starting on a beat, read through its statements, in place of the
+/// sound the track had by the number `clip`. The reading is done on a thread of its own, and
+/// the track has the sound it had until it is done: a caller that needs it done, as before
+/// rendering to a file, asks [`calmdaw_clips_settle`]. The sound read from is not changed.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `statements` points at `count` statements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_clip_set(
+    daw: *const Daw,
+    strip: i32,
+    clip: u32,
+    sound: i32,
+    beat: f64,
+    statements: *const CStatement,
+    count: usize,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let statements: Vec<Statement> = unsafe { slice_of(statements, count) }
+        .iter()
+        .map(|s| Statement {
+            at: s.at,
+            op: match s.kind {
+                0 => Op::Volume(s.value),
+                1 => Op::Rate(s.value),
+                2 => Op::Reverse,
+                3 => Op::Repeat(s.value),
+                4 => Op::End,
+                _ => Op::Resync,
+            },
+            shape: shape_of(s.shape),
+        })
+        .collect();
+    let mut main = daw.main.borrow_mut();
+    let Some(source) = main.sounds.get(&sound).cloned() else {
+        drop(main);
+        return daw.fail("there is no such sound");
+    };
+    let key = (strip as StripId, clip);
+    let mine = {
+        let mut asked = daw.asked.lock().unwrap_or_else(|p| p.into_inner());
+        let next = asked.get(&key).copied().unwrap_or(0) + 1;
+        asked.insert(key, next);
+        next
+    };
+    let (engine, asked) = (daw.engine.clone(), daw.asked.clone());
+    main.compiling.retain(|thread| !thread.is_finished());
+    let thread = std::thread::Builder::new().name("calmdaw sound".into()).spawn(move || {
+        let made = Arc::new(compile(&source, &statements, engine.sample_rate()));
+        let latest = asked.lock().unwrap_or_else(|p| p.into_inner());
+        if latest.get(&key) == Some(&mine) {
+            // What it was is dropped here, and never by a thread that renders.
+            let _ = engine.set_clip(key.0, key.1, beat, made);
+        }
+    });
+    match thread {
+        Ok(thread) => {
+            main.compiling.push(thread);
+            0
+        }
+        Err(why) => {
+            drop(main);
+            daw.fail(why)
+        }
+    }
+}
+
+/// Takes a sound off a track.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_clip_remove(daw: *const Daw, strip: i32, clip: u32) -> i32 {
+    let daw = unsafe { &*daw };
+    let mut asked = daw.asked.lock().unwrap_or_else(|p| p.into_inner());
+    asked.remove(&(strip as StripId, clip));
+    daw.done(daw.engine.remove_clip(strip as StripId, clip))
+}
+
+/// Waits until every sound asked for by [`calmdaw_clip_set`] is on its track.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_clips_settle(daw: *const Daw) {
+    let threads = std::mem::take(&mut unsafe { &*daw }.main.borrow_mut().compiling);
+    for thread in threads {
+        let _ = thread.join();
+    }
+}
+
+/// How many seconds a track's sound lasts as it is heard, its statements taken; less than
+/// nothing where the track has no such sound, or not yet.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_clip_seconds(daw: *const Daw, strip: i32, clip: u32) -> f64 {
+    unsafe { &*daw }.engine.clip(strip as StripId, clip).map_or(-1.0, |sound| sound.seconds())
+}
+
+/// Writes a track's sound as it is heard, its statements taken, to a WAV file.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `path` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_clip_write(daw: *const Daw, strip: i32, clip: u32, path: *const c_char) -> i32 {
+    let daw = unsafe { &*daw };
+    let path = unsafe { text_of(path) };
+    let Some(sound) = daw.engine.clip(strip as StripId, clip) else {
+        return daw.fail("there is no such sound on the track");
+    };
+    daw.done(write_wav(&sound).and_then(|bytes| std::fs::write(path, bytes)))
 }
 
 // -- What is played -------------------------------------------------------------------------

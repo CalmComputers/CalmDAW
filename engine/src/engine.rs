@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use crate::audio::Sound;
 use crate::processor::{
     Block, BlockTransport, Click, Event, EventKind, INPUT_PORTS, MAX_BLOCK, Processor, Saw, Stereo,
 };
@@ -238,9 +239,19 @@ impl DelayLine {
     }
 }
 
+/// A sound on a track: where it starts, in beats, and its frames, which are at the engine's
+/// rate. It is heard from there at its own speed, whatever the tempo does after.
+struct Clip {
+    id: u32,
+    beat: f64,
+    sound: Arc<Sound>,
+}
+
 struct StripState {
     instrument: Option<Box<dyn Processor>>,
     effect: Option<Box<dyn Processor>>,
+    /// The sounds of the track, heard with its instrument while the song plays.
+    clips: Vec<Clip>,
     seq: Arc<Vec<Seq>>,
     cursor: usize,
     /// The notes the strip was last given, each with the id it is struck and let go by: a note
@@ -294,6 +305,9 @@ struct Transport {
     playing: bool,
     origin_frame: u64,
     origin_beat: f64,
+    /// The beat the song is heard from: after `origin_beat` by the count-in, in which the
+    /// sounds of the tracks are silent as their notes are.
+    heard_from: f64,
 }
 
 struct ClickState {
@@ -481,6 +495,7 @@ fn new_strip(id: StripId, kind: StripKind, pos: u64, sample_rate: f64) -> Strip 
         state: Mutex::new(StripState {
             instrument: (kind == StripKind::Track).then(|| Box::new(Saw::new(sample_rate)) as Box<dyn Processor>),
             effect: None,
+            clips: Vec::new(),
             seq: Arc::new(Vec::new()),
             cursor: 0,
             notes: Vec::new(),
@@ -534,6 +549,7 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
     let StripState {
         instrument,
         effect,
+        clips,
         seq,
         cursor,
         notes: _,
@@ -604,6 +620,30 @@ fn render_block(shared: &Shared, graph: &Graph, strip: &Strip, state: &mut Strip
         }
         let silence = &ports[1..];
         instrument.process(&mut Block { frames, events, inputs: silence, out, transport });
+        // The track's sounds, with its instrument: each from the frame its beat falls on, at
+        // its own speed. Where the song is, is where each sound is, so playing from part way
+        // through one, or jumping into one, is heard from there.
+        if graph.transport.playing && !clips.is_empty() {
+            let now = graph.tempo.seconds_at(graph.transport.origin_beat);
+            let since = from as i64 - graph.transport.origin_frame as i64;
+            let heard = graph.transport.frame_of(&graph.tempo, shared.sample_rate, graph.transport.heard_from);
+            let first = heard.saturating_sub(from).min(frames as u64) as usize;
+            for clip in clips.iter() {
+                let before = ((now - graph.tempo.seconds_at(clip.beat)) * shared.sample_rate).round() as i64;
+                for i in first..frames {
+                    let at = before + since + i as i64;
+                    if at < 0 {
+                        continue;
+                    }
+                    let (Some(l), Some(r)) = (clip.sound.left.get(at as usize), clip.sound.right.get(at as usize))
+                    else {
+                        break;
+                    };
+                    out.left[i] += l;
+                    out.right[i] += r;
+                }
+            }
+        }
         instrument_delay.run(out, frames);
         let (main, _) = ports.split_at_mut(1);
         for i in 0..frames {
@@ -727,7 +767,7 @@ impl Engine {
         let mut graph = Graph {
             strips: vec![new_strip(MASTER, StripKind::Master, 0, sample_rate)],
             levels: Vec::new(),
-            transport: Transport { playing: false, origin_frame: 0, origin_beat: 0.0 },
+            transport: Transport { playing: false, origin_frame: 0, origin_beat: 0.0, heard_from: 0.0 },
             tempo: TempoMap::default(),
             bars: Vec::new(),
             clicks: Vec::new(),
@@ -1062,6 +1102,52 @@ impl Engine {
         Ok(())
     }
 
+    /// A sound of a track, starting on a beat, in place of the one the track had by that
+    /// number. Its frames are to be at the engine's rate. It is heard from the strip's next
+    /// block: what the strip has rendered ahead is the sound it had. Gives back the sound it
+    /// was, to be dropped where the caller chooses and never by a thread that renders.
+    pub fn set_clip(
+        &self,
+        id: StripId,
+        clip: u32,
+        beat: f64,
+        sound: Arc<Sound>,
+    ) -> Result<Option<Arc<Sound>>, EngineError> {
+        let graph = read(&self.shared.graph);
+        let strip = &graph.strips[graph.index_of(id)?];
+        if strip.kind != StripKind::Track {
+            return Err(EngineError::Master);
+        }
+        let mut state = lock(&strip.state);
+        match state.clips.iter_mut().find(|c| c.id == clip) {
+            Some(had) => {
+                had.beat = beat;
+                Ok(Some(std::mem::replace(&mut had.sound, sound)))
+            }
+            None => {
+                state.clips.push(Clip { id: clip, beat, sound });
+                Ok(None)
+            }
+        }
+    }
+
+    /// Takes a sound off a track, and gives it back.
+    pub fn remove_clip(&self, id: StripId, clip: u32) -> Result<Option<Arc<Sound>>, EngineError> {
+        let graph = read(&self.shared.graph);
+        let strip = &graph.strips[graph.index_of(id)?];
+        let mut state = lock(&strip.state);
+        let at = state.clips.iter().position(|c| c.id == clip);
+        Ok(at.map(|at| state.clips.swap_remove(at).sound))
+    }
+
+    /// A sound of a track, as the track has it.
+    pub fn clip(&self, id: StripId, clip: u32) -> Option<Arc<Sound>> {
+        let graph = read(&self.shared.graph);
+        let strip = &graph.strips[graph.index_of(id).ok()?];
+        let state = lock(&strip.state);
+        state.clips.iter().find(|c| c.id == clip).map(|c| c.sound.clone())
+    }
+
     pub fn set_tempo(&self, points: &[TempoPoint]) {
         write(&self.shared.graph).tempo = TempoMap::new(points);
     }
@@ -1097,7 +1183,8 @@ impl Engine {
     pub fn play(&self, beat: f64, count_in: f64) {
         let mut graph = write(&self.shared.graph);
         let live = self.shared.live_pos.load(Ordering::Acquire);
-        graph.transport = Transport { playing: true, origin_frame: live, origin_beat: beat - count_in.max(0.0) };
+        graph.transport =
+            Transport { playing: true, origin_frame: live, origin_beat: beat - count_in.max(0.0), heard_from: beat };
         for strip in &mut graph.strips {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             Self::rewind(state, live, false);
@@ -1144,7 +1231,7 @@ impl Engine {
             return;
         }
         let live = self.shared.live_pos.load(Ordering::Acquire);
-        graph.transport = Transport { playing: true, origin_frame: live, origin_beat: beat };
+        graph.transport = Transport { playing: true, origin_frame: live, origin_beat: beat, heard_from: beat };
         for strip in &mut graph.strips {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             Self::rewind(state, live, true);
@@ -1165,7 +1252,7 @@ impl Engine {
         let live = self.shared.live_pos.load(Ordering::Acquire);
         let beat = self.heard_beat_in(&graph, live);
         let was = graph.transport.playing;
-        graph.transport = Transport { playing: false, origin_frame: live, origin_beat: beat };
+        graph.transport = Transport { playing: false, origin_frame: live, origin_beat: beat, heard_from: beat };
         for strip in &mut graph.strips {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             Self::rewind(state, live, was);
@@ -1346,7 +1433,7 @@ impl Engine {
                 .iter_mut()
                 .map(|s| s.state.get_mut().unwrap_or_else(|p| p.into_inner()).pos)
                 .fold(start, u64::max);
-            graph.transport = Transport { playing: true, origin_frame: start, origin_beat: from };
+            graph.transport = Transport { playing: true, origin_frame: start, origin_beat: from, heard_from: from };
             for strip in &mut graph.strips {
                 let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
                 state.pos = start;
@@ -1389,7 +1476,7 @@ impl Engine {
         let end = start + total;
         let mut graph = write(&shared.graph);
         shared.live_pos.store(end, Ordering::Release);
-        graph.transport = Transport { playing: false, origin_frame: end, origin_beat: to };
+        graph.transport = Transport { playing: false, origin_frame: end, origin_beat: to, heard_from: to };
         for strip in &mut graph.strips {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             Self::rewind(state, end, false);

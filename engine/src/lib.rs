@@ -4,11 +4,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 mod engine;
 mod processor;
 mod tempo;
 pub mod wav;
 
+pub use audio::{Op, Sound, Statement, compile};
 pub use engine::{
     ClickAt, ClickKind, Engine, EngineError, FADE_SECONDS, LEAD_SECONDS, LaneTarget, MASTER, MONITOR_THRESHOLD_SECONDS,
     Note, Point, Shape, Slot, StripId, StripKind, value_at,
