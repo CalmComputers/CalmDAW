@@ -1189,6 +1189,11 @@ impl Engine {
             let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
             Self::rewind(state, live, false);
             Self::let_go(state);
+            // The fader and pan are where they are set from the first frame played, and do not
+            // make their way there from wherever a block rendered while stopped last had them:
+            // whether one had been rendered since they were set was the threads' doing, and two
+            // engines given the same things then played a first block that was not the same.
+            state.gains = (f32::NAN, f32::NAN);
             state.cursor = state.seq.partition_point(|s| s.beat < beat);
             if count_in <= 0.0 {
                 Self::chase(state, beat);
@@ -1437,6 +1442,7 @@ impl Engine {
             for strip in &mut graph.strips {
                 let state = strip.state.get_mut().unwrap_or_else(|p| p.into_inner());
                 state.pos = start;
+                state.gains = (f32::NAN, f32::NAN);
                 state.cursor = state.seq.partition_point(|s| s.beat < from);
                 state.fade_len = 0;
                 state.down.clear();
