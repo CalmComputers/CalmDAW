@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use calmdaw_engine::{
-    Bar, ClickAt, ClickKind, Engine, LaneTarget, MASTER, Note, Op, Play, Point, Shape, Slot, Sound, Statement, StripId,
+    Bar, ClickAt, ClickKind, Engine, LaneTarget, MASTER, Note, Op, Play, Point, Shape, Slot, Sound, Statement, StripId, outline, probe,
     StripKind, TempoPoint, compile,
     wav::{WavWriter, read_wav, write_wav},
 };
@@ -58,10 +58,12 @@ pub struct CPoint {
 
 /// A statement of a track's sound: when it is, in seconds from where the sound starts as it is
 /// heard; its value; what it does, 0 a volume, whose value is a gain, 1 a rate, 2 a reverse, 3 a
-/// play, whose value is how many times, 4 an end, 5 a resync; and for a volume or a rate how
-/// the curve gets from it to the next, as a [`CPoint`]'s shape. A play is of the stretch
-/// `from` to `to`, in seconds as `at` is, `to` being no number where it has no end; its `flags`
-/// are 1 for backwards and 2 for the sound itself and not what is heard of it.
+/// play, whose value is how many times, 4 an end, 5 a resync, 6 the file; and for a volume or a
+/// rate how the curve gets from it to the next, as a [`CPoint`]'s shape. A play is of the
+/// stretch `from` to `to`, in seconds as `at` is, `to` being no number where it has no end; the
+/// file is the sound itself `from` a place in it `to` another, or with no number to its end.
+/// The `flags` are 1 for a play backwards, 2 for a play of the sound itself and not what is
+/// heard of it, and 4 for a statement that cuts, with nothing giving way.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CStatement {
@@ -881,9 +883,11 @@ fn statements_of(given: &[CStatement]) -> Vec<Statement> {
                     original: s.flags & 2 != 0,
                 }),
                 4 => Op::End,
+                6 => Op::File { from: s.from, to: s.to.is_finite().then_some(s.to) },
                 _ => Op::Resync,
             },
             shape: shape_of(s.shape),
+            sudden: s.flags & 4 != 0,
         })
         .collect()
 }
@@ -925,6 +929,99 @@ pub unsafe extern "C" fn calmdaw_sound_compile(
     main.next_sound += 1;
     main.sounds.insert(id, Arc::new(made));
     id
+}
+
+/// What is heard at one time of a sound read through statements: see the engine's `Probe`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CProbe {
+    pub file: f64,
+    pub rate: f64,
+    pub moving: f64,
+    pub gain: f64,
+    pub length: f64,
+    pub pass: i32,
+    pub times: i32,
+}
+
+/// A stretch of what is heard that is one stretch of the sound itself: the engine's `Stretch`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CStretch {
+    pub at: f64,
+    pub until: f64,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// What is heard `at` seconds into a sound read through statements, written to `found`: where
+/// in the sound itself it is read from, how fast and which way, how loud, and which time
+/// through a play. Nothing is made or played. 0, or -1 for no such sound.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `statements` points at `count` statements and `found` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_sound_probe(
+    daw: *const Daw,
+    sound: i32,
+    statements: *const CStatement,
+    count: usize,
+    at: f64,
+    found: *mut CProbe,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let statements = statements_of(unsafe { slice_of(statements, count) });
+    let Some(source) = daw.main.borrow().sounds.get(&sound).cloned() else {
+        return daw.fail("there is no such sound");
+    };
+    let p = probe(&source, &statements, at);
+    if !found.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe {
+            *found = CProbe {
+                file: p.file,
+                rate: p.rate,
+                moving: p.moving,
+                gain: p.gain,
+                length: p.length,
+                pass: p.pass as i32,
+                times: p.times as i32,
+            };
+        }
+    }
+    0
+}
+
+/// The whole of a sound read through statements as the stretches of the sound itself it is
+/// made of, in the order they are heard, written to `stretches`, which has room for `room`.
+/// How many there are, which may be more than were written, or -1 for no such sound.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `statements` points at `count` statements and `stretches` has
+/// room for `room` stretches.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_sound_outline(
+    daw: *const Daw,
+    sound: i32,
+    statements: *const CStatement,
+    count: usize,
+    stretches: *mut CStretch,
+    room: usize,
+) -> i64 {
+    let daw = unsafe { &*daw };
+    let statements = statements_of(unsafe { slice_of(statements, count) });
+    let Some(source) = daw.main.borrow().sounds.get(&sound).cloned() else {
+        return i64::from(daw.fail("there is no such sound"));
+    };
+    let found = outline(&source, &statements);
+    if !stretches.is_null() {
+        // SAFETY: the caller's promise.
+        let out = unsafe { std::slice::from_raw_parts_mut(stretches, found.len().min(room)) };
+        for (to, s) in out.iter_mut().zip(&found) {
+            *to = CStretch { at: s.at, until: s.until, from: s.from, to: s.to };
+        }
+    }
+    found.len() as i64
 }
 
 /// A sound's frames, left and right in turn, written to `samples`, which has room for `room`

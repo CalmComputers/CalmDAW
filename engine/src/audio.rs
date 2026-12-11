@@ -25,12 +25,19 @@
 //!   volume, its rates and its plays with it, and what follows is where it was. A reverse
 //!   inside a reverse is forwards again.
 //! - **End** ends the reverse that was last begun and not ended; with none, it stops a play.
-//! - **Resync** puts the head where it would be had nothing been done, as many seconds into
-//!   the sound as have been heard, and stops a play. The rate is 1 from it, and does not make
-//!   its way there: the rate before a resync stays what it was until the resync.
+//! - **File** (Rory, 12 December 2026) says where the head is: the sound itself from a place in
+//!   it, to another or to its end, and past that other is silence. It is what trims: a sound
+//!   with its first second gone is the file from second 1, and a cut is the file said again
+//!   further on. With no file statement the sound is as though one said it from its start at
+//!   its start; with any, nothing is read before the first.
+//! - **Resync** puts the head where it would be had nothing been done since the file was last
+//!   said, as many seconds on from where that began as have been heard since, and stops a
+//!   play. The rate is 1 from it, and does not make its way there: the rate before a resync
+//!   stays what it was until the resync.
 //!
 //! Wherever what is read changes, what was being read gives way to what is read next over
-//! [`JOIN_SECONDS`], so nothing clicks.
+//! [`JOIN_SECONDS`], so nothing clicks; a statement that is `sudden` has none of that, for
+//! where the cut itself is wanted.
 
 use crate::engine::Shape;
 
@@ -77,6 +84,8 @@ pub enum Op {
     Play(Play),
     End,
     Resync,
+    /// The sound itself from a place in it, in seconds, to another or with none to its end.
+    File { from: f64, to: Option<f64> },
 }
 
 /// A statement: when it is, in seconds from the start of the sound as heard, what it does, and
@@ -86,6 +95,8 @@ pub struct Statement {
     pub at: f64,
     pub op: Op,
     pub shape: Shape,
+    /// What was being read does not give way to what this has read: it is cut off, there.
+    pub sudden: bool,
 }
 
 /// How long what was being read takes to give way to what is read next.
@@ -151,6 +162,7 @@ enum Turn {
     Play(Play),
     Stop,
     Resync,
+    File(f64, Option<f64>),
 }
 
 /// What is being read and how it moves: a place in the sound itself or in what is heard, in
@@ -169,6 +181,8 @@ struct Playing {
     length: f64,
     into: f64,
     left: f64,
+    /// Each time it comes round, and where it is over, nothing gives way.
+    sudden: bool,
 }
 
 /// What a frame reads, as one number: a place in the sound itself, in seconds, is itself; a
@@ -223,9 +237,8 @@ fn mirrored(blocks: &[(i64, i64)], frame: i64) -> i64 {
     blocks.iter().fold(frame, |at, (from, to)| if at >= *from && at < *to { from + to - 1 - at } else { at })
 }
 
-/// The sound being made: what each frame reads, and each frame once it has been worked out.
-struct Making<'a> {
-    source: &'a Sound,
+/// What every frame of the sound being made reads, before any frame is worked out.
+struct Plan {
     rate: f64,
     /// What each frame reads, before any reverse: see [`reads`].
     reading: Vec<f64>,
@@ -236,6 +249,16 @@ struct Making<'a> {
     /// the frame it was reading at the edge, and which way it was going.
     edges: Vec<(i64, i64, i64)>,
     join: usize,
+    /// Where it is asked for, as for a probe: how fast each frame was read, and which time
+    /// through a play of how many it was in, none being no play.
+    speed: Vec<f32>,
+    pass: Vec<(u32, u32)>,
+}
+
+/// The sound being made: each frame once it has been worked out.
+struct Making<'a> {
+    source: &'a Sound,
+    plan: &'a Plan,
     /// 0 not yet, 1 being worked out, 2 done.
     state: Vec<u8>,
     left: Vec<f32>,
@@ -245,7 +268,8 @@ struct Making<'a> {
 impl Making<'_> {
     /// A frame as it is heard.
     fn heard(&mut self, frame: i64, depth: u32) -> (f32, f32) {
-        if frame < 0 || frame >= self.reading.len() as i64 {
+        let plan = self.plan;
+        if frame < 0 || frame >= plan.reading.len() as i64 {
             return (0.0, 0.0);
         }
         let at = frame as usize;
@@ -259,11 +283,11 @@ impl Making<'_> {
             return (0.0, 0.0);
         }
         self.state[at] = 1;
-        let mut made = self.before(mirrored(&self.blocks, frame), depth);
+        let mut made = self.before(mirrored(&plan.blocks, frame), depth);
         // Just past the edge of a reverse, what was heard before it gives way.
-        let edge = self.edges.iter().copied().find(|(edge, _, _)| frame >= *edge && frame < edge + self.join as i64);
+        let edge = plan.edges.iter().copied().find(|(edge, _, _)| frame >= *edge && frame < edge + plan.join as i64);
         if let Some((edge, was, way)) = edge {
-            let t = (frame - edge + 1) as f32 / (self.join + 1) as f32;
+            let t = (frame - edge + 1) as f32 / (plan.join + 1) as f32;
             let old = self.before(was + (frame - edge + 1) * way, depth);
             made = (old.0 * (1.0 - t) + made.0 * t, old.1 * (1.0 - t) + made.1 * t);
         }
@@ -275,18 +299,19 @@ impl Making<'_> {
     /// A frame as it would be heard were there no reverse: what it reads, what that gives way
     /// from, and its volume.
     fn before(&mut self, frame: i64, depth: u32) -> (f32, f32) {
-        if frame < 0 || frame >= self.reading.len() as i64 {
+        let plan = self.plan;
+        if frame < 0 || frame >= plan.reading.len() as i64 {
             return (0.0, 0.0);
         }
         let at = frame as usize;
-        let mut made = self.read(self.reading[at], depth);
-        let join = self.joins.partition_point(|j| j.at <= at).checked_sub(1).map(|i| &self.joins[i]);
+        let mut made = self.read(plan.reading[at], depth);
+        let join = plan.joins.partition_point(|j| j.at <= at).checked_sub(1).map(|i| &plan.joins[i]);
         if let Some((from, was)) = join.and_then(|j| j.was.get(at - j.at).map(|was| (j.at, *was))) {
-            let t = (at - from + 1) as f32 / (self.join + 1) as f32;
+            let t = (at - from + 1) as f32 / (plan.join + 1) as f32;
             let old = self.read(was, depth);
             made = (old.0 * (1.0 - t) + made.0 * t, old.1 * (1.0 - t) + made.1 * t);
         }
-        (made.0 * self.volume[at], made.1 * self.volume[at])
+        (made.0 * plan.volume[at], made.1 * plan.volume[at])
     }
 
     fn read(&mut self, reading: f64, depth: u32) -> (f32, f32) {
@@ -297,7 +322,7 @@ impl Making<'_> {
             return read(self.source, reading * self.source.rate);
         }
         // A place in what is heard, between two of its frames.
-        let place = snap((-reading - 1.0) * self.rate);
+        let place = snap((-reading - 1.0) * self.plan.rate);
         let whole = place.floor();
         let t = (place - whole) as f32;
         let first = self.heard(whole as i64, depth + 1);
@@ -309,13 +334,20 @@ impl Making<'_> {
     }
 }
 
-/// Reads a sound through its statements into a new one at `rate` frames a second.
-pub fn compile(source: &Sound, statements: &[Statement], rate: f64) -> Sound {
-    let rate = if rate.is_finite() && rate >= 1.0 { rate } else { 48_000.0 };
+/// Where the sound itself is read from while nothing is played: when that was said, where in
+/// the sound it began, where it ends, and whether its end is sudden.
+#[derive(Clone, Copy)]
+struct Base {
+    at: f64,
+    from: f64,
+    to: Option<f64>,
+    sudden: bool,
+}
+
+/// Works out what every frame reads, at `rate` frames a second. With `noted`, how fast each
+/// was read and which time through a play it was in are kept too.
+fn plan(source: &Sound, statements: &[Statement], rate: f64, noted: bool) -> Plan {
     let length = source.seconds();
-    if length <= 0.0 {
-        return Sound { rate, left: Vec::new(), right: Vec::new() };
-    }
     let mut ordered: Vec<Statement> = statements
         .iter()
         .copied()
@@ -324,9 +356,11 @@ pub fn compile(source: &Sound, statements: &[Statement], rate: f64) -> Sound {
         .collect();
     // By time, those at one time in the order they were given.
     ordered.sort_by(|a, b| a.at.total_cmp(&b.at));
+    // Where the file is said, nothing is read until it first is.
+    let said = ordered.iter().any(|s| matches!(s.op, Op::File { .. }));
 
     let (mut volume, mut speed) = (Curve::new(1.0), Curve::new(1.0));
-    let mut turns: Vec<(f64, Turn)> = Vec::new();
+    let mut turns: Vec<(f64, Turn, bool)> = Vec::new();
     // The reverses, each from where it begins to where it ends, or with no end to the end.
     let mut reverses: Vec<(f64, Option<f64>)> = Vec::new();
     let mut open: Vec<f64> = Vec::new();
@@ -338,6 +372,10 @@ pub fn compile(source: &Sound, statements: &[Statement], rate: f64) -> Sound {
             Op::Rate(to) if to.is_finite() => speed.points.push(point(to.clamp(0.0, FASTEST), false)),
             Op::Volume(_) | Op::Rate(_) => {}
             Op::Reverse => open.push(at),
+            Op::File { from, to } => {
+                let from = if from.is_finite() { from.max(0.0) } else { 0.0 };
+                turns.push((at, Turn::File(from, to.filter(|to| to.is_finite())), statement.sudden));
+            }
             Op::Play(play) => {
                 let times = if play.times.is_finite() { play.times.round().clamp(1.0, 4096.0) } else { 1.0 };
                 let from = if play.from.is_finite() { play.from.max(0.0) } else { 0.0 };
@@ -347,17 +385,20 @@ pub fn compile(source: &Sound, statements: &[Statement], rate: f64) -> Sound {
                     None if !play.original && from < at => Some(at),
                     to => to,
                 };
-                if to.is_some_and(|to| to > from) || (to.is_none() && play.original) {
-                    turns.push((at, Turn::Play(Play { from, to, times, ..play })));
+                if to.is_some_and(|to| to > from) {
+                    turns.push((at, Turn::Play(Play { from, to, times, ..play }), statement.sudden));
+                } else if to.is_none() && play.original {
+                    // As it was first said: the file from there, with no end.
+                    turns.push((at, Turn::File(from, None), statement.sudden));
                 }
             }
             Op::End => match open.pop() {
                 Some(from) if at > from => reverses.push((from, Some(at))),
                 Some(_) => {}
-                None => turns.push((at, Turn::Stop)),
+                None => turns.push((at, Turn::Stop, statement.sudden)),
             },
             Op::Resync => {
-                turns.push((at, Turn::Resync));
+                turns.push((at, Turn::Resync, statement.sudden));
                 speed.points.push(CurvePoint { at, value: 1.0, shape: Shape::Hold, sudden: true });
             }
         }
@@ -368,79 +409,111 @@ pub fn compile(source: &Sound, statements: &[Statement], rate: f64) -> Sound {
     let join = ((JOIN_SECONDS * rate) as usize).max(1);
     let most = (LONGEST_SECONDS * rate) as usize;
     let settled = volume.last().max(speed.last());
-    let mut making = Making {
-        source,
+    let room = (length * rate) as usize + join;
+    let mut made = Plan {
         rate,
-        reading: Vec::with_capacity((length * rate) as usize + join),
-        volume: Vec::with_capacity((length * rate) as usize + join),
+        reading: Vec::with_capacity(room),
+        volume: Vec::with_capacity(room),
         joins: Vec::new(),
         blocks: Vec::new(),
         edges: Vec::new(),
         join,
-        state: Vec::new(),
-        left: Vec::new(),
-        right: Vec::new(),
+        speed: Vec::new(),
+        pass: Vec::new(),
     };
 
     // What each frame reads. The head is where the sound itself is read while nothing is
     // played; a play reads its stretch, and the head waits.
+    let mut base = if said { None } else { Some(Base { at: 0.0, from: 0.0, to: None, sudden: false }) };
     let mut head = 0.0f64;
     let mut playing: Option<Playing> = None;
     let mut turn = 0;
     // The frame after the last one that read anything, which is where the new sound ends.
     let mut heard = 0;
+    // Where the file came to the end it was said to have, and gave way to silence.
+    let mut ended = None;
+    // Whether the frame before read the file itself.
+    let mut filed = false;
     let within = |seconds: f64| (0.0..source.frames() as f64).contains(&snap(seconds * source.rate));
     for frame in 0..most {
         let time = frame as f64 * step;
         let moving = speed.at(time);
-        let motion = |head: f64, playing: &Option<Playing>| match playing {
+        let motion = |head: f64, base: &Option<Base>, playing: &Option<Playing>| match playing {
             Some(Playing { play, length, into, .. }) => Motion {
                 heard: !play.original,
                 at: if play.backwards { play.from + length - into } else { play.from + into },
                 way: if play.backwards { -step } else { step },
             },
-            None => Motion { heard: false, at: head, way: step },
+            // Before the file is first said, and past where it was said to end, is silence.
+            None => Motion {
+                heard: false,
+                at: if base.is_some_and(|b| b.to.is_none_or(|to| head < to - 1e-9)) { head } else { -1.0 },
+                way: step,
+            },
         };
-        let was = motion(head, &playing);
-        let mut changed = false;
+        let mut was = motion(head, &base, &playing);
+        let (mut changed, mut sudden) = (false, false);
         // A play comes round, or is over.
         if let Some(now) = &mut playing {
             if now.left <= 1e-9 {
+                sudden |= now.sudden;
                 playing = None;
                 changed = true;
             } else if now.into >= now.length - 1e-9 {
+                sudden |= now.sudden;
                 now.into -= now.length;
                 changed = true;
             }
         }
-        while let Some((_, next)) = turns.get(turn).filter(|(at, _)| *at <= time) {
+        while let Some((_, next, abrupt)) = turns.get(turn).filter(|(at, _, _)| *at <= time) {
             turn += 1;
             changed = true;
+            sudden |= *abrupt;
             match *next {
                 Turn::Resync => {
                     playing = None;
-                    head = time;
+                    // Where the head would be had nothing been done since the file was last said.
+                    if let Some(base) = base {
+                        head = base.from + (time - base.at);
+                    }
                 }
                 Turn::Stop => playing = None,
-                Turn::Play(play) => match play.to {
-                    Some(to) => {
-                        let length = to - play.from;
-                        playing = Some(Playing { play, length, into: 0.0, left: length * play.times });
-                    }
-                    None => {
-                        playing = None;
-                        head = play.from;
-                    }
-                },
+                Turn::File(from, to) => {
+                    playing = None;
+                    base = Some(Base { at: time, from, to, sudden: *abrupt });
+                    head = from;
+                }
+                Turn::Play(play) => {
+                    // Only a play with an end is a turn.
+                    let length = play.to.unwrap_or(play.from) - play.from;
+                    playing = Some(Playing { play, length, into: 0.0, left: length * play.times, sudden: *abrupt });
+                }
             }
         }
-        let now = motion(head, &playing);
-        if changed && frame > 0 {
-            let was = (0..join).map(|k| reads(Motion { at: was.at + was.way * moving * k as f64, ..was })).collect();
-            making.joins.push(Join { at: frame, was });
+        let now = motion(head, &base, &playing);
+        // The file comes to where it was said to end.
+        if !changed && filed && !now.heard && now.at < 0.0 {
+            changed = true;
+            sudden = base.is_some_and(|b| b.sudden);
+            ended = Some(frame);
+            // What gives way is the file, going on past where it was said to end.
+            was = Motion { heard: false, at: head, way: step };
         }
-        making.reading.push(reads(now));
-        making.volume.push(volume.at(time) as f32);
+        filed = !now.heard && now.at >= 0.0;
+        if changed && !sudden && frame > 0 {
+            let was = (0..join).map(|k| reads(Motion { at: was.at + was.way * moving * k as f64, ..was })).collect();
+            made.joins.push(Join { at: frame, was });
+        }
+        made.reading.push(reads(now));
+        made.volume.push(volume.at(time) as f32);
+        if noted {
+            made.speed.push(moving as f32);
+            made.pass.push(playing.as_ref().map_or((0, 0), |p| {
+                let times = p.play.times as u32;
+                let through = ((p.length * p.play.times - p.left) / p.length).floor() as u32 + 1;
+                (through.clamp(1, times.max(1)), times)
+            }));
+        }
         if now.heard || within(now.at) {
             heard = frame + 1;
         }
@@ -454,40 +527,161 @@ pub fn compile(source: &Sound, statements: &[Statement], rate: f64) -> Sound {
         // Nothing more will be heard: nothing is left to change what is read, and the head
         // is past the end, or everything is standing still for good.
         let still = moving <= 0.0 && time >= settled;
-        if turn >= turns.len() && (still || (playing.is_none() && head >= length)) {
+        let over = base.is_none_or(|b| head >= b.to.map_or(length, |to| to.min(length)));
+        // A file that has just come to its end is heard out first.
+        let fading = made.joins.last().is_some_and(|j| ended == Some(j.at) && frame + 1 < j.at + join);
+        // And one about to come to it is let come to it.
+        let closing = filed
+            && playing.is_none()
+            && base.is_some_and(|b| !b.sudden && b.to.is_some_and(|to| to < length && head >= to - 1e-9));
+        if turn >= turns.len() && !fading && !closing && (still || (playing.is_none() && over)) {
             break;
         }
     }
-    // What gave way at the very end is heard out.
-    let tail =
-        making.joins.last().map_or(0, |j| if j.at >= heard { 0 } else { (j.at + join).min(making.reading.len()) });
-    let frames = heard.max(tail).min(making.reading.len());
-    making.reading.truncate(frames);
-    making.volume.truncate(frames);
-    making.state = vec![0; frames];
-    making.left = vec![0.0; frames];
-    making.right = vec![0.0; frames];
+    // What gave way at the very end is heard out: where something was still to be read, and
+    // where the file was cut short of its own end.
+    let tail = made.joins.last().map_or(0, |j| {
+        if j.at > heard || (j.at == heard && ended != Some(j.at)) { 0 } else { (j.at + join).min(made.reading.len()) }
+    });
+    let frames = heard.max(tail).min(made.reading.len());
+    made.reading.truncate(frames);
+    made.volume.truncate(frames);
+    made.speed.truncate(frames);
+    made.pass.truncate(frames);
 
     let frame_of = |seconds: f64| ((seconds * rate).round() as i64).clamp(0, frames as i64);
-    making.blocks = reverses
+    made.blocks = reverses
         .iter()
         .map(|(from, to)| (frame_of(*from), to.map_or(frames as i64, frame_of)))
         .filter(|(from, to)| to > from)
         .collect();
-    making.blocks.sort_by_key(|(from, to)| std::cmp::Reverse(to - from));
+    made.blocks.sort_by_key(|(from, to)| std::cmp::Reverse(to - from));
     // How what was heard just before each edge of a reverse carried on.
-    for (from, to) in making.blocks.clone() {
+    for (from, to) in made.blocks.clone() {
         for edge in [from, to] {
             if edge >= 2 && edge < frames as i64 {
-                let (last, before) = (mirrored(&making.blocks, edge - 1), mirrored(&making.blocks, edge - 2));
-                making.edges.push((edge, last, last - before));
+                let (last, before) = (mirrored(&made.blocks, edge - 1), mirrored(&made.blocks, edge - 2));
+                made.edges.push((edge, last, last - before));
             }
         }
     }
+    made
+}
+
+/// Reads a sound through its statements into a new one at `rate` frames a second.
+pub fn compile(source: &Sound, statements: &[Statement], rate: f64) -> Sound {
+    let rate = if rate.is_finite() && rate >= 1.0 { rate } else { 48_000.0 };
+    if source.seconds() <= 0.0 {
+        return Sound { rate, left: Vec::new(), right: Vec::new() };
+    }
+    let plan = plan(source, statements, rate, false);
+    let frames = plan.reading.len();
+    let mut making = Making { source, plan: &plan, state: vec![0; frames], left: vec![0.0; frames], right: vec![0.0; frames] };
     for frame in 0..frames as i64 {
         making.heard(frame, 0);
     }
     Sound { rate, left: making.left, right: making.right }
+}
+
+/// What is heard at one time of a sound read through its statements.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Probe {
+    /// Where in the sound itself what is heard there is read from, in seconds, whatever plays
+    /// and reverses it comes by; no number for silence.
+    pub file: f64,
+    /// What the rate statements have the rate as there.
+    pub rate: f64,
+    /// How fast, and which way, the place in the sound itself is moving: less than nothing is
+    /// backwards. No number where that cannot be said.
+    pub moving: f64,
+    pub gain: f64,
+    /// Which time through a play it is, of how many; nothing and nothing outside a play.
+    pub pass: u32,
+    pub times: u32,
+    /// How long the whole lasts as it is heard, in seconds.
+    pub length: f64,
+}
+
+/// A stretch of what is heard that is one stretch of the sound itself, read straight through:
+/// from `at` until `until`, in seconds heard, the sound itself `from` to `to`; no number for
+/// both where it is silence. Read backwards, `to` is before `from`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stretch {
+    pub at: f64,
+    pub until: f64,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// How finely a probe and an outline look: frames a second.
+const TRACE: f64 = 1000.0;
+
+/// Where in the sound itself a frame of the plan is read from, following plays and reverses.
+fn place(plan: &Plan, length: f64, frame: i64, depth: u32) -> f64 {
+    if frame < 0 || frame >= plan.reading.len() as i64 || depth > DEEPEST {
+        return f64::NAN;
+    }
+    let reading = plan.reading[mirrored(&plan.blocks, frame) as usize];
+    if reading.is_nan() || reading >= length {
+        f64::NAN
+    } else if reading >= 0.0 {
+        reading
+    } else {
+        place(plan, length, ((-reading - 1.0) * plan.rate).round() as i64, depth + 1)
+    }
+}
+
+/// What is heard `at` seconds into a sound read through its statements: for saying it, since
+/// it cannot be seen.
+pub fn probe(source: &Sound, statements: &[Statement], at: f64) -> Probe {
+    let plan = plan(source, statements, TRACE, true);
+    let (length, frames) = (source.seconds(), plan.reading.len());
+    let frame = (at * TRACE).round() as i64;
+    let heard = frames as f64 / TRACE;
+    if frame < 0 || frame >= frames as i64 {
+        return Probe { file: f64::NAN, rate: 1.0, moving: f64::NAN, gain: 1.0, pass: 0, times: 0, length: heard };
+    }
+    let file = place(&plan, length, frame, 0);
+    let (pass, times) = plan.pass[frame as usize];
+    Probe {
+        file,
+        rate: f64::from(plan.speed[frame as usize]),
+        moving: (place(&plan, length, frame + 1, 0) - file) * TRACE,
+        gain: f64::from(plan.volume[frame as usize]),
+        pass,
+        times,
+        length: heard,
+    }
+}
+
+/// The whole of a sound read through its statements, as the stretches of the sound itself it
+/// is made of, in the order they are heard.
+pub fn outline(source: &Sound, statements: &[Statement]) -> Vec<Stretch> {
+    let plan = plan(source, statements, TRACE, false);
+    let length = source.seconds();
+    let places: Vec<f64> = (0..plan.reading.len() as i64).map(|frame| place(&plan, length, frame, 0)).collect();
+    let mut stretches = Vec::new();
+    let mut first = 0;
+    for frame in 1..=places.len() {
+        // A stretch ends where the sound does, where silence begins or ends, and where the
+        // place read is not where the two frames before it were leading.
+        let ends = frame == places.len() || places[frame].is_nan() != places[first].is_nan() || {
+            let (a, b, c) = (places[frame.saturating_sub(2)], places[frame - 1], places[frame]);
+            !c.is_nan() && if frame - first >= 2 { (c - b - (b - a)).abs() > 3e-4 } else { (c - b).abs() > 0.02 }
+        };
+        if ends {
+            let (from, last) = (places[first], places[frame - 1]);
+            // The last frame is read to its end, the way the stretch was going.
+            let way = if frame - first >= 2 { last - places[frame - 2] } else { 1.0 / TRACE };
+            stretches.push(Stretch { at: first as f64 / TRACE, until: frame as f64 / TRACE, from, to: last + way });
+            first = frame;
+        }
+    }
+    // What a file cut short gives way to at the very end is no stretch of its own.
+    while stretches.last().is_some_and(|s: &Stretch| s.from.is_nan()) {
+        stretches.pop();
+    }
+    stretches
 }
 
 #[cfg(test)]
@@ -513,11 +707,11 @@ mod tests {
     }
 
     fn at(time: f64, op: Op) -> Statement {
-        Statement { at: time, op, shape: Shape::Linear }
+        Statement { at: time, op, shape: Shape::Linear, sudden: false }
     }
 
     fn held(time: f64, op: Op) -> Statement {
-        Statement { at: time, op, shape: Shape::Hold }
+        Statement { at: time, op, shape: Shape::Hold, sudden: false }
     }
 
     /// A play of what is heard between two times, so many times.
@@ -725,5 +919,79 @@ mod tests {
         let statements = [at(0.5, play(0.25, 0.5, 2.0)), at(1.2, Op::Reverse), at(1.6, Op::End)];
         let made = compile(&level(2.0), &statements, RATE);
         assert!(made.left[100..1900].iter().all(|s| (*s - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn the_file_said_from_a_place_is_the_sound_trimmed_and_a_resync_comes_back_to_it() {
+        // The first half second gone, and the last: what is left is from where it was said.
+        let file = |from: f64, to: Option<f64>| Op::File { from, to };
+        let made = compile(&clock(3.0), &[at(0.0, file(0.5, Some(2.5)))], RATE);
+        assert!(near(head(&made, 0.25), 0.75));
+        // What it ends on gives way to silence, and that is heard out.
+        assert!(near(made.seconds(), 2.0 + JOIN_SECONDS), "{}", made.seconds());
+        // Said later, nothing is read before it: the sound stays where it was, less its start.
+        let made = compile(&clock(3.0), &[at(0.5, file(0.5, None))], RATE);
+        assert_eq!(made.left[250], 0.0);
+        assert!(near(head(&made, 1.0), 1.0));
+        // A cut is the file said again, and a resync is back to the one last said.
+        let statements =
+            [at(0.0, file(0.0, None)), at(1.0, file(2.0, None)), at(1.5, play(1.0, 1.5, 1.0)), at(2.5, Op::Resync)];
+        let made = compile(&clock(5.0), &statements, RATE);
+        assert!(near(head(&made, 1.25), 2.25));
+        assert!(near(head(&made, 1.75), 2.25));
+        assert!(near(head(&made, 2.75), 3.75));
+    }
+
+    #[test]
+    fn a_file_said_to_end_gives_way_to_silence_and_a_sudden_one_is_cut() {
+        let ends = at(0.0, Op::File { from: 0.0, to: Some(1.0) });
+        let made = compile(&level(2.0), &[ends], RATE);
+        assert_eq!(made.left[999], 1.0);
+        assert!(made.left[1001] > 0.0 && made.left[1001] < 1.0);
+        assert_eq!(made.frames(), 1004);
+        let made = compile(&level(2.0), &[Statement { sudden: true, ..ends }], RATE);
+        assert_eq!(made.frames(), 1000);
+        // And something said after it is still heard.
+        let made = compile(&level(2.0), &[ends, at(1.5, Op::File { from: 0.0, to: Some(0.25) })], RATE);
+        assert_eq!((made.left[1250], made.left[1600]), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_sudden_statement_cuts_and_any_other_gives_way() {
+        // A step from one level to another: the sound itself, from where it is louder.
+        let mut source = level(2.0);
+        source.left[1000..].fill(0.5);
+        let jump = Statement { at: 0.5, op: Op::File { from: 1.5, to: None }, shape: Shape::Hold, sudden: false };
+        let made = compile(&source, &[at(0.0, Op::File { from: 0.0, to: None }), jump], RATE);
+        assert!(made.left[501] > 0.5 && made.left[501] < 1.0);
+        let made = compile(&source, &[at(0.0, Op::File { from: 0.0, to: None }), Statement { sudden: true, ..jump }], RATE);
+        assert_eq!((made.left[499], made.left[500]), (1.0, 0.5));
+    }
+
+    #[test]
+    fn a_probe_says_where_in_the_sound_what_is_heard_is_read_from() {
+        let statements = [
+            held(0.0, Op::Volume(0.5)),
+            at(1.25, play(1.0, 1.25, 3.0)),
+            at(2.0, Op::Resync),
+            at(3.0, Op::Reverse),
+            at(4.0, Op::End),
+        ];
+        let source = clock(5.0);
+        let inside = probe(&source, &statements, 1.6);
+        assert!(near(inside.file, 1.1), "{}", inside.file);
+        assert_eq!((inside.pass, inside.times, inside.gain), (2, 3, 0.5));
+        let back = probe(&source, &statements, 3.25);
+        assert!(near(back.file, 3.75) && near(back.moving, -1.0), "{} {}", back.file, back.moving);
+        assert!(near(back.length, 5.0));
+        assert!(probe(&source, &statements, 9.0).file.is_nan());
+    }
+
+    #[test]
+    fn an_outline_is_the_stretches_of_the_sound_in_the_order_they_are_heard() {
+        let statements = [at(0.0, Op::File { from: 0.5, to: None }), at(1.0, play(0.5, 1.0, 2.0)), at(2.0, Op::Resync)];
+        let heard = outline(&clock(4.0), &statements);
+        let said: Vec<_> = heard.iter().map(|s| [s.at, s.until, s.from, s.to].map(|n| (n * 100.0).round() / 100.0)).collect();
+        assert_eq!(said, [[0.0, 1.0, 0.5, 1.5], [1.0, 1.5, 1.0, 1.5], [1.5, 2.0, 1.0, 1.5], [2.0, 3.5, 2.5, 4.0]]);
     }
 }
