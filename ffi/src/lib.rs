@@ -864,6 +864,92 @@ pub unsafe extern "C" fn calmdaw_sound_new(
     id
 }
 
+fn statements_of(given: &[CStatement]) -> Vec<Statement> {
+    given
+        .iter()
+        .map(|s| Statement {
+            at: s.at,
+            op: match s.kind {
+                0 => Op::Volume(s.value),
+                1 => Op::Rate(s.value),
+                2 => Op::Reverse,
+                3 => Op::Play(Play {
+                    from: s.from,
+                    to: s.to.is_finite().then_some(s.to),
+                    times: s.value,
+                    backwards: s.flags & 1 != 0,
+                    original: s.flags & 2 != 0,
+                }),
+                4 => Op::End,
+                _ => Op::Resync,
+            },
+            shape: shape_of(s.shape),
+        })
+        .collect()
+}
+
+/// Reads a sound through statements into a new sound, at the rate the sound itself has, for
+/// a caller that wants the frames and not a track that plays them, as for a sampler's sample:
+/// [`calmdaw_sound_frames`] gives them. Done before it returns. The new sound's number, with
+/// how many frames it has and at what rate written where asked, or -1.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `statements` points at `count` statements, and `frames` and `rate`
+/// can be written or are null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_sound_compile(
+    daw: *const Daw,
+    sound: i32,
+    statements: *const CStatement,
+    count: usize,
+    frames: *mut usize,
+    rate: *mut f64,
+) -> i32 {
+    let daw = unsafe { &*daw };
+    let statements = statements_of(unsafe { slice_of(statements, count) });
+    let Some(source) = daw.main.borrow().sounds.get(&sound).cloned() else {
+        return daw.fail("there is no such sound");
+    };
+    let made = compile(&source, &statements, source.rate);
+    // SAFETY: the caller's promise.
+    unsafe {
+        if !frames.is_null() {
+            *frames = made.frames();
+        }
+        if !rate.is_null() {
+            *rate = made.rate;
+        }
+    }
+    let mut main = daw.main.borrow_mut();
+    let id = main.next_sound;
+    main.next_sound += 1;
+    main.sounds.insert(id, Arc::new(made));
+    id
+}
+
+/// A sound's frames, left and right in turn, written to `samples`, which has room for `room`
+/// frames. How many were written, or -1 for no such sound.
+///
+/// # Safety
+/// As [`calmdaw_strip_add`]; `samples` has room for `room` frames of two channels.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calmdaw_sound_frames(daw: *const Daw, sound: i32, samples: *mut f32, room: usize) -> i64 {
+    let daw = unsafe { &*daw };
+    let Some(sound) = daw.main.borrow().sounds.get(&sound).cloned() else {
+        return i64::from(daw.fail("there is no such sound"));
+    };
+    let count = sound.frames().min(room);
+    if count > 0 && !samples.is_null() {
+        // SAFETY: the caller's promise.
+        let out = unsafe { std::slice::from_raw_parts_mut(samples, count * 2) };
+        for (frame, pair) in out.chunks_exact_mut(2).enumerate() {
+            pair[0] = sound.left[frame];
+            pair[1] = sound.right[frame];
+        }
+    }
+    count as i64
+}
+
 /// Forgets a sound. A track that has it goes on having it.
 ///
 /// # Safety
@@ -891,27 +977,7 @@ pub unsafe extern "C" fn calmdaw_clip_set(
     count: usize,
 ) -> i32 {
     let daw = unsafe { &*daw };
-    let statements: Vec<Statement> = unsafe { slice_of(statements, count) }
-        .iter()
-        .map(|s| Statement {
-            at: s.at,
-            op: match s.kind {
-                0 => Op::Volume(s.value),
-                1 => Op::Rate(s.value),
-                2 => Op::Reverse,
-                3 => Op::Play(Play {
-                    from: s.from,
-                    to: s.to.is_finite().then_some(s.to),
-                    times: s.value,
-                    backwards: s.flags & 1 != 0,
-                    original: s.flags & 2 != 0,
-                }),
-                4 => Op::End,
-                _ => Op::Resync,
-            },
-            shape: shape_of(s.shape),
-        })
-        .collect();
+    let statements = statements_of(unsafe { slice_of(statements, count) });
     let mut main = daw.main.borrow_mut();
     let Some(source) = main.sounds.get(&sound).cloned() else {
         drop(main);
