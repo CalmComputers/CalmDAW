@@ -23,7 +23,14 @@
 //!   end is the head put there, to go on from.
 //! - **Reverse** to **End**: what would be heard of that stretch is heard backwards, its
 //!   volume, its rates and its plays with it, and what follows is where it was. A reverse
-//!   inside a reverse is forwards again.
+//!   inside a reverse is forwards again. Statements at one time are done in the order they are
+//!   in, and that is what a rate or a volume at a reverse's own time goes by: before the
+//!   reverse, as they are to begin with, the curve is part of what is reversed, and is heard
+//!   backwards with it; after the reverse, the curve is on top of the reversed sound, heard
+//!   the way round it is written from the reverse to its end (Rory, 12 December 2026). So a
+//!   rate of 1 falling to 0, with a reverse before it, is the sound backwards slowing to a
+//!   stop, and with the reverse after it, a tape stop heard backwards. A reverse with no end
+//!   takes its curves with it whatever the order.
 //! - **End** ends the reverse that was last begun and not ended; with none, it stops a play.
 //! - **File** (Rory, 12 December 2026) says where the head is: the sound itself from a place in
 //!   it, to another or to its end, and past that other is silence. It is what trims: a sound
@@ -120,24 +127,21 @@ struct CurvePoint {
     sudden: bool,
 }
 
-/// A curve of points, read at times that never go back.
+/// A curve of points, in the order of their times.
 struct Curve {
     points: Vec<CurvePoint>,
-    next: usize,
 }
 
 impl Curve {
     fn new(first: f64) -> Self {
         let before = CurvePoint { at: f64::NEG_INFINITY, value: first, shape: Shape::Hold, sudden: false };
-        Self { points: vec![before], next: 1 }
+        Self { points: vec![before] }
     }
 
-    fn at(&mut self, time: f64) -> f64 {
-        while self.points.get(self.next).is_some_and(|p| p.at <= time) {
-            self.next += 1;
-        }
-        let from = self.points[self.next - 1];
-        let Some(to) = self.points.get(self.next).filter(|to| !to.sudden && from.at.is_finite()) else {
+    fn at(&self, time: f64) -> f64 {
+        let next = self.points.partition_point(|p| p.at <= time).max(1);
+        let from = self.points[next - 1];
+        let Some(to) = self.points.get(next).filter(|to| !to.sudden && from.at.is_finite()) else {
             return from.value;
         };
         let t = ((time - from.at) / (to.at - from.at)).clamp(0.0, 1.0);
@@ -360,18 +364,30 @@ fn plan(source: &Sound, statements: &[Statement], rate: f64, noted: bool) -> Pla
     let said = ordered.iter().any(|s| matches!(s.op, Op::File { .. }));
 
     let (mut volume, mut speed) = (Curve::new(1.0), Curve::new(1.0));
+    // Whether a curve is on top of a reverse and not reversed with it: one of its points is
+    // at the reverse's own time and after it in the order.
+    let follows = |index: usize, wanted: fn(&Op) -> bool| {
+        ordered[index + 1..].iter().take_while(|s| s.at == ordered[index].at).any(|s| wanted(&s.op))
+    };
     let mut turns: Vec<(f64, Turn, bool)> = Vec::new();
     // The reverses, each from where it begins to where it ends, or with no end to the end.
     let mut reverses: Vec<(f64, Option<f64>)> = Vec::new();
-    let mut open: Vec<f64> = Vec::new();
-    for statement in &ordered {
+    let mut open: Vec<(f64, bool, bool)> = Vec::new();
+    // The stretches over which the rate, and the volume, are read the other way round, so
+    // that reversed they are the way round they were written.
+    let (mut fast, mut loud): (Vec<(f64, f64)>, Vec<(f64, f64)>) = (Vec::new(), Vec::new());
+    for (index, statement) in ordered.iter().enumerate() {
         let at = statement.at;
         let point = |value: f64, sudden: bool| CurvePoint { at, value, shape: statement.shape, sudden };
         match statement.op {
             Op::Volume(gain) if gain.is_finite() => volume.points.push(point(gain.max(0.0), false)),
             Op::Rate(to) if to.is_finite() => speed.points.push(point(to.clamp(0.0, FASTEST), false)),
             Op::Volume(_) | Op::Rate(_) => {}
-            Op::Reverse => open.push(at),
+            Op::Reverse => open.push((
+                at,
+                follows(index, |op| matches!(op, Op::Rate(_))),
+                follows(index, |op| matches!(op, Op::Volume(_))),
+            )),
             Op::File { from, to } => {
                 let from = if from.is_finite() { from.max(0.0) } else { 0.0 };
                 turns.push((at, Turn::File(from, to.filter(|to| to.is_finite())), statement.sudden));
@@ -393,7 +409,15 @@ fn plan(source: &Sound, statements: &[Statement], rate: f64, noted: bool) -> Pla
                 }
             }
             Op::End => match open.pop() {
-                Some(from) if at > from => reverses.push((from, Some(at))),
+                Some((from, rate, gain)) if at > from => {
+                    reverses.push((from, Some(at)));
+                    if rate {
+                        fast.push((from, at));
+                    }
+                    if gain {
+                        loud.push((from, at));
+                    }
+                }
                 Some(_) => {}
                 None => turns.push((at, Turn::Stop, statement.sudden)),
             },
@@ -403,9 +427,21 @@ fn plan(source: &Sound, statements: &[Statement], rate: f64, noted: bool) -> Pla
             }
         }
     }
-    reverses.extend(open.into_iter().map(|from| (from, None)));
+    reverses.extend(open.into_iter().map(|(from, _, _)| (from, None)));
 
     let step = 1.0 / rate;
+    // The time a curve is read at for a time: the other way round through each stretch it is
+    // on top of, the longest first, as the reverses themselves are taken.
+    let longest_first = |stretches: &mut Vec<(f64, f64)>| stretches.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+    longest_first(&mut fast);
+    longest_first(&mut loud);
+    let turned = |stretches: &[(f64, f64)], time: f64| {
+        stretches.iter().fold(time, |at, (from, to)| {
+            // By frames, as the reverse is: the frame a frame is heard as.
+            let (first, end, frame) = ((from * rate).round(), (to * rate).round(), (at * rate).round());
+            if frame >= first && frame < end { (first + end - 1.0 - frame) * step } else { at }
+        })
+    };
     let join = ((JOIN_SECONDS * rate) as usize).max(1);
     let most = (LONGEST_SECONDS * rate) as usize;
     let settled = volume.last().max(speed.last());
@@ -437,7 +473,7 @@ fn plan(source: &Sound, statements: &[Statement], rate: f64, noted: bool) -> Pla
     let within = |seconds: f64| (0.0..source.frames() as f64).contains(&snap(seconds * source.rate));
     for frame in 0..most {
         let time = frame as f64 * step;
-        let moving = speed.at(time);
+        let moving = speed.at(turned(&fast, time));
         let motion = |head: f64, base: &Option<Base>, playing: &Option<Playing>| match playing {
             Some(Playing { play, length, into, .. }) => Motion {
                 heard: !play.original,
@@ -505,7 +541,7 @@ fn plan(source: &Sound, statements: &[Statement], rate: f64, noted: bool) -> Pla
             made.joins.push(Join { at: frame, was });
         }
         made.reading.push(reads(now));
-        made.volume.push(volume.at(time) as f32);
+        made.volume.push(volume.at(turned(&loud, time)) as f32);
         if noted {
             made.speed.push(moving as f32);
             made.pass.push(playing.as_ref().map_or((0, 0), |p| {
@@ -800,6 +836,29 @@ mod tests {
             [at(1.0, Op::Reverse), held(1.5, Op::Volume(0.25)), at(2.0, Op::End), held(2.0, Op::Volume(1.0))];
         let made = compile(&level(3.0), &statements, RATE);
         assert_eq!((made.left[1250], made.left[1750], made.left[2500]), (0.25, 1.0, 1.0));
+    }
+
+    #[test]
+    fn a_rate_after_a_reverse_at_its_time_is_on_top_of_it_and_one_before_is_reversed_with_it() {
+        let ramp = |shape| Statement { at: 1.0, op: Op::Rate(1.0), shape, sudden: false };
+        let stop = at(2.0, Op::Rate(0.0));
+        // The rate first, as it is to begin with: a tape stop, heard backwards. It read half
+        // a second of the sound from second 1, so it starts still at 1.5 and gets back to 1.
+        let taken = [ramp(Shape::Linear), at(1.0, Op::Reverse), stop, at(2.0, Op::End)];
+        let made = compile(&clock(3.0), &taken, RATE);
+        assert!(near(head(&made, 1.01), 1.5), "{}", head(&made, 1.01));
+        assert!(head(&made, 1.9) < 1.1 && head(&made, 1.9) > 1.0);
+        // The reverse first: the sound backwards, slowing to a stop. It starts at 1.5 at full
+        // speed, and is nearly at 1 half way.
+        let on_top = [at(1.0, Op::Reverse), ramp(Shape::Linear), stop, at(2.0, Op::End)];
+        let made = compile(&clock(3.0), &on_top, RATE);
+        assert!(near(head(&made, 1.01), 1.49), "{}", head(&made, 1.01));
+        assert!(near(head(&made, 1.5), 1.125), "{}", head(&made, 1.5));
+        // A volume goes by its own place in the order.
+        let quiet = Statement { at: 1.0, op: Op::Volume(1.0), shape: Shape::Linear, sudden: false };
+        let on_top = [at(1.0, Op::Reverse), quiet, held(2.0, Op::Volume(0.0)), at(2.0, Op::End), held(2.0, Op::Volume(1.0))];
+        let made = compile(&level(3.0), &on_top, RATE);
+        assert!(made.left[(1.1 * RATE) as usize] > 0.85 && made.left[(1.9 * RATE) as usize] < 0.15);
     }
 
     #[test]
